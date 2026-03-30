@@ -6,6 +6,7 @@ target_sources(ReSTIR PRIVATE
     GBufferPass.cs.slang
     GBufferPass.cpp
     GBufferPass.h
+    InitialCandidatePass.cs.slang
     InitialCandidatePass.cpp
     InitialCandidatePass.h
     ReSTIR.cpp

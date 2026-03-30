@@ -27,6 +27,9 @@
  **************************************************************************/
 #pragma once
 #include "Falcor.h"
+#include "Rendering/Lights/EmissiveLightSampler.h"
+#include "Rendering/Lights/EmissiveUniformSampler.h"
+#include "Rendering/Lights/EnvMapSampler.h"
 #include "RenderGraph/RenderPass.h"
 
 using namespace Falcor;
@@ -34,7 +37,7 @@ using namespace Falcor;
 class InitialCandidatePass : public RenderPass
 {
 public:
-    FALCOR_PLUGIN_CLASS(InitialCandidatePass, "InitialCandidatePass", "Minimal initial candidate scaffold pass.");
+    FALCOR_PLUGIN_CLASS(InitialCandidatePass, "InitialCandidatePass", "Direct-light baseline pass used before ReSTIR reuse is added.");
 
     static ref<InitialCandidatePass> create(ref<Device> pDevice, const Properties& props)
     {
@@ -45,10 +48,21 @@ public:
 
     Properties getProperties() const override;
     RenderPassReflection reflect(const CompileData& compileData) override;
-    void compile(RenderContext* pRenderContext, const CompileData& compileData) override {}
+    void compile(RenderContext* pRenderContext, const CompileData& compileData) override;
     void execute(RenderContext* pRenderContext, const RenderData& renderData) override;
     void renderUI(Gui::Widgets& widget) override;
-    void setScene(RenderContext* pRenderContext, const ref<Scene>& pScene) override {}
+    void setScene(RenderContext* pRenderContext, const ref<Scene>& pScene) override;
     bool onMouseEvent(const MouseEvent& mouseEvent) override { return false; }
     bool onKeyEvent(const KeyboardEvent& keyEvent) override { return false; }
+
+private:
+    void recreatePrograms();
+
+    ref<Scene> mpScene;
+    ref<ComputePass> mpDirectLightingPass;
+    std::unique_ptr<EmissiveLightSampler> mpEmissiveSampler;
+    std::unique_ptr<EnvMapSampler> mpEnvMapSampler;
+    uint2 mFrameDim = {0, 0};
+    uint32_t mFrameIndex = 0;
+    bool mGBufferAdjustShadingNormals = false;
 };

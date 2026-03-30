@@ -26,11 +26,26 @@
  # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  **************************************************************************/
 #include "InitialCandidatePass.h"
+#include "RenderGraph/RenderPassHelpers.h"
+#include "RenderGraph/RenderPassStandardFlags.h"
 
 namespace
 {
-const char kInput[] = "input";
-const char kOutput[] = "output";
+const std::string kDirectLightingFile = "RenderPasses/ReSTIR/InitialCandidatePass.cs.slang";
+
+const ChannelList kInputChannels = {
+    {"vbuffer", "gVBuffer", "Visibility buffer in packed format"},
+    {"posW", "gPosW", "Position in world space"},
+    {"normW", "gNormW", "Normal in world space"},
+    {"depth", "gDepth", "Linear depth"},
+    {"diffuseOpacity", "gDiffuseOpacity", "Diffuse reflection albedo and opacity"},
+    {"specRough", "gSpecRough", "Specular reflectance and roughness"},
+    {"viewW", "gViewW", "View direction in world space"},
+};
+
+const ChannelList kOutputChannels = {
+    {"output", "gOutput", "Direct-light baseline output", false /* optional */, ResourceFormat::RGBA32Float},
+};
 } // namespace
 
 InitialCandidatePass::InitialCandidatePass(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice) {}
@@ -43,24 +58,122 @@ Properties InitialCandidatePass::getProperties() const
 RenderPassReflection InitialCandidatePass::reflect(const CompileData& compileData)
 {
     RenderPassReflection reflector;
-    reflector.addInput(kInput, "Input texture from the previous ReSTIR stage.");
-    reflector.addOutput(kOutput, "Initial candidate output.")
-        .format(ResourceFormat::RGBA32Float)
-        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    addRenderPassInputs(reflector, kInputChannels);
+    addRenderPassOutputs(reflector, kOutputChannels, ResourceBindFlags::UnorderedAccess, compileData.defaultTexDims);
     return reflector;
+}
+
+void InitialCandidatePass::compile(RenderContext* pRenderContext, const CompileData& compileData)
+{
+    mFrameDim = compileData.defaultTexDims;
 }
 
 void InitialCandidatePass::execute(RenderContext* pRenderContext, const RenderData& renderData)
 {
-    const auto& pInput = renderData.getTexture(kInput);
-    const auto& pOutput = renderData.getTexture(kOutput);
-    if (!pInput || !pOutput)
+    if (!mpScene)
     {
-        logWarning("InitialCandidatePass::execute() - missing input or output resource.");
+        clearRenderPassChannels(pRenderContext, kOutputChannels, renderData);
         return;
     }
 
-    pRenderContext->blit(pInput->getSRV(), pOutput->getRTV());
+    if (is_set(mpScene->getUpdates(), IScene::UpdateFlags::RecompileNeeded) ||
+        is_set(mpScene->getUpdates(), IScene::UpdateFlags::GeometryChanged) ||
+        is_set(mpScene->getUpdates(), IScene::UpdateFlags::LightCollectionChanged) ||
+        is_set(mpScene->getUpdates(), IScene::UpdateFlags::EmissiveMaterialsChanged) ||
+        is_set(mpScene->getUpdates(), IScene::UpdateFlags::EnvMapChanged) ||
+        is_set(mpScene->getUpdates(), IScene::UpdateFlags::RenderSettingsChanged))
+    {
+        recreatePrograms();
+    }
+
+    for (const auto& channel : kInputChannels)
+    {
+        if (!renderData.getTexture(channel.name))
+        {
+            clearRenderPassChannels(pRenderContext, kOutputChannels, renderData);
+            logWarning("InitialCandidatePass::execute() - missing input resource '{}'.", channel.name);
+            return;
+        }
+    }
+
+    mGBufferAdjustShadingNormals = renderData.getDictionary().getValue(Falcor::kRenderPassGBufferAdjustShadingNormals, false);
+
+    if (mpScene->getRenderSettings().useEmissiveLights)
+        mpScene->getILightCollection(pRenderContext);
+
+    if (mpScene->useEmissiveLights())
+    {
+        if (!mpEmissiveSampler)
+            mpEmissiveSampler = std::make_unique<EmissiveUniformSampler>(pRenderContext, mpScene->getILightCollection(pRenderContext));
+        else
+            mpEmissiveSampler->update(pRenderContext, mpScene->getILightCollection(pRenderContext));
+    }
+    else if (mpEmissiveSampler)
+    {
+        mpEmissiveSampler = nullptr;
+    }
+
+    if (mpScene->useEnvLight())
+    {
+        if (!mpEnvMapSampler)
+            mpEnvMapSampler = std::make_unique<EnvMapSampler>(mpDevice, mpScene->getEnvMap());
+    }
+    else if (mpEnvMapSampler)
+    {
+        mpEnvMapSampler = nullptr;
+    }
+
+    if (!mpDirectLightingPass)
+    {
+        ProgramDesc desc;
+        desc.addShaderModules(mpScene->getShaderModules());
+        desc.addShaderLibrary(kDirectLightingFile).csEntry("main");
+        desc.addTypeConformances(mpScene->getTypeConformances());
+
+        auto defines = mpScene->getSceneDefines();
+        defines.add("GBUFFER_ADJUST_SHADING_NORMALS", mGBufferAdjustShadingNormals ? "1" : "0");
+        defines.add("USE_ENV_BACKGROUND", mpScene->useEnvBackground() ? "1" : "0");
+        defines.add("USE_ENV_LIGHT", mpScene->useEnvLight() ? "1" : "0");
+        defines.add("USE_EMISSIVE_LIGHTS", mpScene->useEmissiveLights() ? "1" : "0");
+        if (mpEmissiveSampler) defines.add(mpEmissiveSampler->getDefines());
+
+        mpDirectLightingPass = ComputePass::create(mpDevice, desc, defines, true);
+    }
+
+    mpDirectLightingPass->addDefine("GBUFFER_ADJUST_SHADING_NORMALS", mGBufferAdjustShadingNormals ? "1" : "0");
+    mpDirectLightingPass->addDefine("USE_ENV_BACKGROUND", mpScene->useEnvBackground() ? "1" : "0");
+    mpDirectLightingPass->addDefine("USE_ENV_LIGHT", mpScene->useEnvLight() ? "1" : "0");
+    mpDirectLightingPass->addDefine("USE_EMISSIVE_LIGHTS", mpScene->useEmissiveLights() ? "1" : "0");
+
+    auto rootVar = mpDirectLightingPass->getRootVar();
+    mpScene->bindShaderData(rootVar["gScene"]);
+
+    auto var = rootVar["gInitialCandidatePass"];
+    for (const auto& channel : kInputChannels)
+        var[channel.name] = renderData.getTexture(channel.name);
+    var["frameDim"] = mFrameDim;
+    var["frameIndex"] = mFrameIndex;
+    if (mpEmissiveSampler) mpEmissiveSampler->bindShaderData(var["emissiveSampler"]);
+    if (mpEnvMapSampler) mpEnvMapSampler->bindShaderData(var["envMapSampler"]);
+
+    rootVar["gOutput"] = renderData.getTexture("output");
+
+    mpDirectLightingPass->execute(pRenderContext, mFrameDim.x, mFrameDim.y);
+    ++mFrameIndex;
 }
 
 void InitialCandidatePass::renderUI(Gui::Widgets& widget) {}
+
+void InitialCandidatePass::setScene(RenderContext* pRenderContext, const ref<Scene>& pScene)
+{
+    mpScene = pScene;
+    recreatePrograms();
+    mFrameIndex = 0;
+}
+
+void InitialCandidatePass::recreatePrograms()
+{
+    mpDirectLightingPass = nullptr;
+    mpEmissiveSampler = nullptr;
+    mpEnvMapSampler = nullptr;
+}
