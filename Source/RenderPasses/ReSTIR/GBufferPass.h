@@ -34,7 +34,7 @@ using namespace Falcor;
 class GBufferPass : public RenderPass
 {
 public:
-    FALCOR_PLUGIN_CLASS(GBufferPass, "GBufferPass", "Minimal scaffold pass that outputs a solid debug color.");
+    FALCOR_PLUGIN_CLASS(GBufferPass, "GBufferPass", "Surface-data preparation pass for ReSTIR DI.");
 
     static ref<GBufferPass> create(ref<Device> pDevice, const Properties& props)
     {
@@ -45,10 +45,18 @@ public:
 
     Properties getProperties() const override;
     RenderPassReflection reflect(const CompileData& compileData) override;
-    void compile(RenderContext* pRenderContext, const CompileData& compileData) override {}
+    void compile(RenderContext* pRenderContext, const CompileData& compileData) override;
     void execute(RenderContext* pRenderContext, const RenderData& renderData) override;
     void renderUI(Gui::Widgets& widget) override;
-    void setScene(RenderContext* pRenderContext, const ref<Scene>& pScene) override {}
+    void setScene(RenderContext* pRenderContext, const ref<Scene>& pScene) override;
     bool onMouseEvent(const MouseEvent& mouseEvent) override { return false; }
     bool onKeyEvent(const KeyboardEvent& keyEvent) override { return false; }
+
+private:
+    void recreatePrograms();
+
+    ref<Scene> mpScene;
+    ref<ComputePass> mpPrepareSurfaceDataPass;
+    uint2 mFrameDim = {0, 0};
+    bool mGBufferAdjustShadingNormals = false;
 };

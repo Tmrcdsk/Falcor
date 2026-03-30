@@ -3,6 +3,7 @@ add_plugin(ReSTIR)
 target_sources(ReSTIR PRIVATE
     FinalShadingPass.cpp
     FinalShadingPass.h
+    GBufferPass.cs.slang
     GBufferPass.cpp
     GBufferPass.h
     InitialCandidatePass.cpp
