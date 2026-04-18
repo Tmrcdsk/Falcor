@@ -79,14 +79,7 @@
 - `ReSTIRLightType::Emissive`
 - `ReSTIRLightType::Environment`
 
-注意这里和最开始文档草稿里的旧写法不同。现在代码里不再使用：
-
-- `ReSTIRLightTypeInvalid`
-- `ReSTIRLightTypeAnalytic`
-- `ReSTIRLightTypeEmissive`
-- `ReSTIRLightTypeEnvironment`
-
-而是统一使用带作用域的写法，并在写入 `uint lightType` 字段时显式转换，例如：
+统一使用带作用域的写法，并在写入 `uint lightType` 字段时显式转换，例如：
 
 - `sample.lightType = uint(ReSTIRLightType::Invalid);`
 
