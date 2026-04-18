@@ -33,9 +33,11 @@ namespace
 {
 const std::string kPrepareSurfaceDataFile = "RenderPasses/ReSTIR/GBufferPass.cs.slang";
 const std::string kInputVBuffer = "vbuffer";
+const std::string kInputMotionVector = "mvec";
 
 const ChannelList kInputChannels = {
     {kInputVBuffer, "gVBuffer", "Visibility buffer in packed format"},
+    {kInputMotionVector, "mvec", "Motion vector buffer used later by temporal reuse", true /* optional */, ResourceFormat::RG32Float},
 };
 
 const ChannelList kOutputChannels = {
@@ -46,6 +48,9 @@ const ChannelList kOutputChannels = {
     {"diffuseOpacity", "gDiffuseOpacity", "Diffuse reflection albedo and opacity", true /* optional */, ResourceFormat::RGBA32Float},
     {"specRough", "gSpecRough", "Specular reflectance and roughness", true /* optional */, ResourceFormat::RGBA32Float},
     {"viewW", "gViewW", "View direction in world space", true /* optional */, ResourceFormat::RGBA32Float},
+    {"motionVec", "gMotionVec", "Motion vector needed for temporal reprojection", true /* optional */, ResourceFormat::RG32Float},
+    {"instanceID", "gInstanceID", "Geometry instance identifier for history validation", true /* optional */, ResourceFormat::R32Uint},
+    {"primitiveID", "gPrimitiveID", "Primitive identifier for history validation", true /* optional */, ResourceFormat::R32Uint},
 };
 } // namespace
 
@@ -102,19 +107,22 @@ void GBufferPass::execute(RenderContext* pRenderContext, const RenderData& rende
 
         auto defines = mpScene->getSceneDefines();
         defines.add("GBUFFER_ADJUST_SHADING_NORMALS", mGBufferAdjustShadingNormals ? "1" : "0");
+        defines.add(getValidResourceDefines(kInputChannels, renderData));
         defines.add(getValidResourceDefines(kOutputChannels, renderData));
 
         mpPrepareSurfaceDataPass = ComputePass::create(mpDevice, desc, defines, true);
     }
 
     mpPrepareSurfaceDataPass->addDefine("GBUFFER_ADJUST_SHADING_NORMALS", mGBufferAdjustShadingNormals ? "1" : "0");
+    mpPrepareSurfaceDataPass->getProgram()->addDefines(getValidResourceDefines(kInputChannels, renderData));
     mpPrepareSurfaceDataPass->getProgram()->addDefines(getValidResourceDefines(kOutputChannels, renderData));
 
     auto rootVar = mpPrepareSurfaceDataPass->getRootVar();
     mpScene->bindShaderData(rootVar["gScene"]);
 
     auto var = rootVar["gPrepareSurfaceData"];
-    var["vbuffer"] = pVBuffer;
+    for (const auto& channel : kInputChannels)
+        var[channel.name] = renderData.getTexture(channel.name);
     var["frameDim"] = mFrameDim;
 
     for (const auto& channel : kOutputChannels)

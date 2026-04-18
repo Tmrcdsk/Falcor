@@ -12,6 +12,7 @@ def render_graph_ReSTIRDI():
     g.addPass(createPass("ToneMapper", {'autoExposure': False, 'exposureCompensation': 0.0}), "ToneMapper")
 
     g.addEdge("VBufferRT.vbuffer", "GBufferPass.vbuffer")
+    g.addEdge("VBufferRT.mvec", "GBufferPass.mvec")
     g.addEdge("VBufferRT.vbuffer", "InitialCandidatePass.vbuffer")
     g.addEdge("GBufferPass.posW", "InitialCandidatePass.posW")
     g.addEdge("GBufferPass.normW", "InitialCandidatePass.normW")
@@ -33,6 +34,9 @@ def render_graph_ReSTIRDI():
     g.markOutput("GBufferPass.diffuseOpacity")
     g.markOutput("GBufferPass.specRough")
     g.markOutput("GBufferPass.viewW")
+    g.markOutput("GBufferPass.motionVec")
+    g.markOutput("GBufferPass.instanceID")
+    g.markOutput("GBufferPass.primitiveID")
     g.markOutput("InitialCandidatePass.output")
     g.markOutput("TemporalResamplingPass.output")
     g.markOutput("SpatialResamplingPass.output")

@@ -10,6 +10,7 @@ target_sources(ReSTIR PRIVATE
     InitialCandidatePass.cpp
     InitialCandidatePass.h
     ReSTIR.cpp
+    ReSTIRData.slangh
     SpatialResamplingPass.cpp
     SpatialResamplingPass.h
     TemporalResamplingPass.cpp

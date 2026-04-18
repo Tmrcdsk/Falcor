@@ -1,0 +1,158 @@
+/***************************************************************************
+ # Copyright (c) 2015-23, NVIDIA CORPORATION. All rights reserved.
+ #
+ # Redistribution and use in source and binary forms, with or without
+ # modification, are permitted provided that the following conditions
+ # are met:
+ #  * Redistributions of source code must retain the above copyright
+ #    notice, this list of conditions and the following disclaimer.
+ #  * Redistributions in binary form must reproduce the above copyright
+ #    notice, this list of conditions and the following disclaimer in the
+ #    documentation and/or other materials provided with the distribution.
+ #  * Neither the name of NVIDIA CORPORATION nor the names of its
+ #    contributors may be used to endorse or promote products derived
+ #    from this software without specific prior written permission.
+ #
+ # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS "AS IS" AND ANY
+ # EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ # IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ # PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+ # CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ # EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ # PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ # PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ # OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ **************************************************************************/
+#ifndef RESTIR_DATA_SLANGH
+#define RESTIR_DATA_SLANGH
+
+static const uint kInvalidReSTIRID = 0xffffffffu;
+
+enum class ReSTIRLightType : uint32_t
+{
+    Invalid = 0,
+    Analytic = 1,
+    Emissive = 2,
+    Environment = 3,
+};
+
+/** Minimal light sample record carried by ReSTIR DI.
+    This is not just a light ID. It stores enough data to re-evaluate the
+    target function at the current shading point without keeping the full
+    original candidate list around.
+*/
+struct ReSTIRLightSample
+{
+    uint lightType;              ///< One of ReSTIRLightType.
+    uint lightID;                ///< Analytic light ID, or kInvalidReSTIRID if not applicable.
+    uint instanceID;             ///< Reserved for geometry-backed lights if needed later.
+    uint primitiveID;            ///< Emissive triangle ID, or kInvalidReSTIRID if not applicable.
+
+    float3 posW;                 ///< Sampled point on the light, if meaningful for this light type.
+    float distance;              ///< Distance from shading point to sampled point, or a large sentinel.
+    float3 normalW;              ///< Light-space normal for geometry-backed lights.
+    float pdf;                   ///< PDF used to generate this candidate.
+    float3 radiance;             ///< Radiance term carried by the candidate.
+    float targetPdf;             ///< Cached target PDF estimate used for p-hat/W evaluation.
+};
+
+/** Surface data we will need once temporal/spatial reuse is enabled.
+    For now this is intentionally minimal and mirrors the textures emitted by
+    the current GBufferPass rather than introducing a packed surface buffer.
+*/
+struct ReSTIRSurfaceData
+{
+    float3 posW;
+    float depth;
+    float3 normalW;
+    uint instanceID;
+    float4 diffuseOpacity;
+    uint primitiveID;
+    float4 specRough;
+    float3 viewW;
+    float2 motionVector;
+    uint valid;
+};
+
+/** Minimal weighted reservoir used by ReSTIR DI.
+    The fields are kept explicit and simple so the first implementation is easy
+    to reason about before adding more aggressive packing or reuse metadata.
+*/
+struct ReSTIRReservoir
+{
+    ReSTIRLightSample y;         ///< Selected sample.
+    float wSum;                  ///< Running sum of incoming weights.
+    float W;                     ///< Final contribution weight after normalization.
+    float M;                     ///< Effective sample count / confidence estimate.
+    float cachedTargetPdf;       ///< Optional cache of target PDF for later shading.
+    uint age;                    ///< Age in frames for temporal reuse debugging/clamping.
+    uint sourceFrame;            ///< Source frame index for history tracking.
+    int2 sourcePixel;            ///< Source pixel for debugging and temporal tracing.
+};
+
+struct ReSTIRHistoryData
+{
+    ReSTIRReservoir reservoir;
+    ReSTIRSurfaceData surface;
+};
+
+ReSTIRLightSample createInvalidReSTIRLightSample()
+{
+    ReSTIRLightSample sample = {};
+    sample.lightType = uint(ReSTIRLightType::Invalid);
+    sample.lightID = kInvalidReSTIRID;
+    sample.instanceID = kInvalidReSTIRID;
+    sample.primitiveID = kInvalidReSTIRID;
+    sample.distance = 0.f;
+    sample.targetPdf = 0.f;
+    return sample;
+}
+
+ReSTIRSurfaceData createInvalidReSTIRSurfaceData()
+{
+    ReSTIRSurfaceData surface = {};
+    surface.instanceID = kInvalidReSTIRID;
+    surface.primitiveID = kInvalidReSTIRID;
+    surface.valid = 0u;
+    return surface;
+}
+
+ReSTIRReservoir createEmptyReSTIRReservoir()
+{
+    ReSTIRReservoir reservoir = {};
+    reservoir.y = createInvalidReSTIRLightSample();
+    reservoir.sourcePixel = int2(-1, -1);
+    return reservoir;
+}
+
+bool updateReSTIRReservoir(inout ReSTIRReservoir reservoir, const ReSTIRLightSample sample, const float weight, const float randomUniform)
+{
+    if (weight <= 0.f)
+        return false;
+
+    reservoir.wSum += weight;
+    reservoir.M += 1.f;
+
+    if (randomUniform * reservoir.wSum < weight)
+    {
+        reservoir.y = sample;
+        return true;
+    }
+
+    return false;
+}
+
+void finalizeReSTIRReservoir(inout ReSTIRReservoir reservoir, const float targetPdf)
+{
+    reservoir.cachedTargetPdf = targetPdf;
+    reservoir.y.targetPdf = targetPdf;
+
+    if (targetPdf > 0.f && reservoir.M > 0.f)
+        reservoir.W = reservoir.wSum / (targetPdf * reservoir.M);
+    else
+        reservoir.W = 0.f;
+}
+
+#endif // RESTIR_DATA_SLANGH
