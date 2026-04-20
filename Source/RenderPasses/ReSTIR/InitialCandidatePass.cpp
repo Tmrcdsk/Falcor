@@ -31,7 +31,14 @@
 
 namespace
 {
-const std::string kDirectLightingFile = "RenderPasses/ReSTIR/InitialCandidatePass.cs.slang";
+std::string resolveShaderPath(const std::filesystem::path& relativePath)
+{
+    const auto sourcePath = getProjectDirectory() / "Source" / relativePath;
+    return std::filesystem::exists(sourcePath) ? sourcePath.string() : relativePath.generic_string();
+}
+
+const std::string kDirectLightingFile = resolveShaderPath("RenderPasses/ReSTIR/InitialCandidatePass.cs.slang");
+const char kCandidateCount[] = "candidateCount";
 
 const ChannelList kInputChannels = {
     {"vbuffer", "gVBuffer", "Visibility buffer in packed format"},
@@ -45,14 +52,29 @@ const ChannelList kInputChannels = {
 
 const ChannelList kOutputChannels = {
     {"output", "gOutput", "Direct-light baseline output", false /* optional */, ResourceFormat::RGBA32Float},
+    {"selectedLightID", "gSelectedLightID", "Encoded selected light identifier", false /* optional */, ResourceFormat::R32Uint},
+    {"reservoirWSum", "gReservoirWSum", "Reservoir running weight sum", false /* optional */, ResourceFormat::R32Float},
+    {"reservoirM", "gReservoirM", "Reservoir effective sample count", false /* optional */, ResourceFormat::R32Float},
+    {"reservoirW", "gReservoirW", "Reservoir final contribution weight", false /* optional */, ResourceFormat::R32Float},
 };
 } // namespace
 
-InitialCandidatePass::InitialCandidatePass(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice) {}
+InitialCandidatePass::InitialCandidatePass(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice)
+{
+    for (const auto& [key, value] : props)
+    {
+        if (key == kCandidateCount)
+            mCandidateCount = std::max(1u, (uint32_t)value);
+        else
+            logWarning("Unknown property '{}' in InitialCandidatePass properties.", key);
+    }
+}
 
 Properties InitialCandidatePass::getProperties() const
 {
-    return {};
+    Properties props;
+    props[kCandidateCount] = mCandidateCount;
+    return props;
 }
 
 RenderPassReflection InitialCandidatePass::reflect(const CompileData& compileData)
@@ -153,16 +175,21 @@ void InitialCandidatePass::execute(RenderContext* pRenderContext, const RenderDa
         var[channel.name] = renderData.getTexture(channel.name);
     var["frameDim"] = mFrameDim;
     var["frameIndex"] = mFrameIndex;
+    var["candidateCount"] = mCandidateCount;
     if (mpEmissiveSampler) mpEmissiveSampler->bindShaderData(var["emissiveSampler"]);
     if (mpEnvMapSampler) mpEnvMapSampler->bindShaderData(var["envMapSampler"]);
 
-    rootVar["gOutput"] = renderData.getTexture("output");
+    for (const auto& channel : kOutputChannels)
+        rootVar[channel.texname] = renderData.getTexture(channel.name);
 
     mpDirectLightingPass->execute(pRenderContext, mFrameDim.x, mFrameDim.y);
     ++mFrameIndex;
 }
 
-void InitialCandidatePass::renderUI(Gui::Widgets& widget) {}
+void InitialCandidatePass::renderUI(Gui::Widgets& widget)
+{
+    widget.var("Candidate count", mCandidateCount, 1u, 64u, 1u);
+}
 
 void InitialCandidatePass::setScene(RenderContext* pRenderContext, const ref<Scene>& pScene)
 {

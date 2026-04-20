@@ -26,7 +26,7 @@
  # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  **************************************************************************/
 import RenderPasses.RTXDIPass.LoadShadingData;
-#include "RenderPasses/ReSTIR/ReSTIRData.slangh"
+#include "ReSTIRData.slangh"
 
 RWTexture2D<float4> gOutput;
 RWTexture2D<float4> gPosW;

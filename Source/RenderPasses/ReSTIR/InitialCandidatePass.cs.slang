@@ -30,14 +30,22 @@ import Rendering.Lights.EmissiveLightSampler;
 import Rendering.Lights.EnvMapSampler;
 import Rendering.Lights.LightHelpers;
 import Scene.RaytracingInline;
+import Utils.Color.ColorHelpers;
 import Utils.Geometry.GeometryHelpers;
 import Utils.Sampling.TinyUniformSampleGenerator;
+#include "ReSTIRData.slangh"
 
 RWTexture2D<float4> gOutput;
+RWTexture2D<uint> gSelectedLightID;
+RWTexture2D<float> gReservoirWSum;
+RWTexture2D<float> gReservoirM;
+RWTexture2D<float> gReservoirW;
 
 static const bool kUseEmissiveLights = USE_EMISSIVE_LIGHTS;
 static const bool kUseEnvLight = USE_ENV_LIGHT;
 static const float kRayTMax = 1e30f;
+static const uint kEncodedInvalidLightID = 0u;
+static const uint kEncodedEnvironmentLightID = 0x80000000u;
 
 struct InitialCandidatePass
 {
@@ -53,9 +61,70 @@ struct InitialCandidatePass
 
     uint2 frameDim;
     uint frameIndex;
+    uint candidateCount;
 
-    bool sampleAnalyticDirect(const float3 shadingPos, const float3 shadingNormal, const ShadingData sd, const IMaterialInstance mi, inout TinyUniformSampleGenerator sg, out float3 contribution)
+    uint getCandidateSourceCount()
     {
+        uint sourceCount = 0u;
+        if (gScene.getLightCount() > 0u)
+            ++sourceCount;
+        if (kUseEmissiveLights)
+            ++sourceCount;
+        if (kUseEnvLight)
+            ++sourceCount;
+        return sourceCount;
+    }
+
+    uint encodeSelectedLightID(const ReSTIRLightSample sample)
+    {
+        if (sample.lightType == uint(ReSTIRLightType::Analytic))
+            return sample.lightID + 1u;
+
+        if (sample.lightType == uint(ReSTIRLightType::Emissive))
+            return 0x40000000u | (sample.primitiveID & 0x3fffffffu);
+
+        if (sample.lightType == uint(ReSTIRLightType::Environment))
+            return kEncodedEnvironmentLightID;
+
+        return kEncodedInvalidLightID;
+    }
+
+    bool evaluateCandidate(
+        const ShadingData sd,
+        const IMaterialInstance mi,
+        inout TinyUniformSampleGenerator sg,
+        const float3 dir,
+        const float3 radiance,
+        out float3 contribution,
+        out float targetPdf
+    )
+    {
+        contribution = float3(0.f);
+        targetPdf = 0.f;
+
+        if (!all(isfinite(radiance)) || !any(radiance > 0.f))
+            return false;
+
+        contribution = mi.eval(sd, dir, sg) * radiance;
+        if (!all(isfinite(contribution)) || !any(contribution > 0.f))
+            return false;
+
+        targetPdf = max(luminance(contribution), 0.f);
+        return targetPdf > 0.f;
+    }
+
+    bool sampleAnalyticCandidate(
+        const float3 shadingPos,
+        const float3 shadingNormal,
+        const ShadingData sd,
+        const IMaterialInstance mi,
+        const uint sourceCount,
+        inout TinyUniformSampleGenerator sg,
+        out ReSTIRLightSample sample,
+        out float3 contribution
+    )
+    {
+        sample = createInvalidReSTIRLightSample();
         contribution = float3(0.f);
 
         const uint lightCount = gScene.getLightCount();
@@ -63,12 +132,25 @@ struct InitialCandidatePass
             return false;
 
         const uint lightIndex = min(uint(sampleNext1D(sg) * lightCount), lightCount - 1);
+        const float typeSelectionPdf = 1.f / sourceCount;
+        const float lightSelectionPdf = 1.f / lightCount;
+        const LightData light = gScene.getLight(lightIndex);
+
         AnalyticLightSample lightSample;
-        if (!sampleLight(shadingPos, gScene.getLight(lightIndex), sg, lightSample))
+        if (!sampleLight(shadingPos, light, sg, lightSample))
             return false;
 
-        const float3 Li = lightSample.Li * lightCount;
-        if (!any(Li > 0.f))
+        float proposalPdf = typeSelectionPdf * lightSelectionPdf;
+        const bool analyticSampleCarriesInvPdf =
+            light.type == LightType::Rect ||
+            light.type == LightType::Sphere ||
+            light.type == LightType::Disc;
+        float3 incidentRadiance = analyticSampleCarriesInvPdf ? lightSample.Li * lightSample.pdf : lightSample.Li;
+
+        if (lightSample.pdf > 0.f)
+            proposalPdf *= lightSample.pdf;
+
+        if (!isfinite(proposalPdf) || proposalPdf <= 0.f)
             return false;
 
         SceneRayQuery<1> rayQuery;
@@ -76,12 +158,35 @@ struct InitialCandidatePass
         if (!rayQuery.traceVisibilityRay(ray))
             return false;
 
-        contribution = mi.eval(sd, lightSample.dir, sg) * Li;
-        return any(contribution > 0.f);
+        float targetPdf = 0.f;
+        if (!evaluateCandidate(sd, mi, sg, lightSample.dir, incidentRadiance, contribution, targetPdf))
+            return false;
+
+        sample.lightType = uint(ReSTIRLightType::Analytic);
+        sample.lightID = lightIndex;
+        sample.instanceID = kInvalidReSTIRID;
+        sample.primitiveID = kInvalidReSTIRID;
+        sample.posW = lightSample.posW;
+        sample.distance = lightSample.distance;
+        sample.normalW = lightSample.normalW;
+        sample.pdf = proposalPdf;
+        sample.radiance = incidentRadiance;
+        sample.targetPdf = targetPdf;
+        return true;
     }
 
-    bool sampleEnvDirect(const float3 shadingPos, const float3 shadingNormal, const ShadingData sd, const IMaterialInstance mi, inout TinyUniformSampleGenerator sg, out float3 contribution)
+    bool sampleEnvCandidate(
+        const float3 shadingPos,
+        const float3 shadingNormal,
+        const ShadingData sd,
+        const IMaterialInstance mi,
+        const uint sourceCount,
+        inout TinyUniformSampleGenerator sg,
+        out ReSTIRLightSample sample,
+        out float3 contribution
+    )
     {
+        sample = createInvalidReSTIRLightSample();
         contribution = float3(0.f);
 
         if (!kUseEnvLight)
@@ -91,8 +196,8 @@ struct InitialCandidatePass
         if (!envMapSampler.sample(sampleNext2D(sg), lightSample))
             return false;
 
-        const float3 Li = lightSample.pdf > 0.f ? lightSample.Le / lightSample.pdf : float3(0.f);
-        if (!any(Li > 0.f))
+        const float proposalPdf = (1.f / sourceCount) * lightSample.pdf;
+        if (!isfinite(proposalPdf) || proposalPdf <= 0.f)
             return false;
 
         SceneRayQuery<1> rayQuery;
@@ -100,12 +205,35 @@ struct InitialCandidatePass
         if (!rayQuery.traceVisibilityRay(ray))
             return false;
 
-        contribution = mi.eval(sd, lightSample.dir, sg) * Li;
-        return any(contribution > 0.f);
+        float targetPdf = 0.f;
+        if (!evaluateCandidate(sd, mi, sg, lightSample.dir, lightSample.Le, contribution, targetPdf))
+            return false;
+
+        sample.lightType = uint(ReSTIRLightType::Environment);
+        sample.lightID = kInvalidReSTIRID;
+        sample.instanceID = kInvalidReSTIRID;
+        sample.primitiveID = kInvalidReSTIRID;
+        sample.posW = float3(0.f);
+        sample.distance = kRayTMax;
+        sample.normalW = -lightSample.dir;
+        sample.pdf = proposalPdf;
+        sample.radiance = lightSample.Le;
+        sample.targetPdf = targetPdf;
+        return true;
     }
 
-    bool sampleEmissiveDirect(const float3 shadingPos, const float3 shadingNormal, const ShadingData sd, const IMaterialInstance mi, inout TinyUniformSampleGenerator sg, out float3 contribution)
+    bool sampleEmissiveCandidate(
+        const float3 shadingPos,
+        const float3 shadingNormal,
+        const ShadingData sd,
+        const IMaterialInstance mi,
+        const uint sourceCount,
+        inout TinyUniformSampleGenerator sg,
+        out ReSTIRLightSample sample,
+        out float3 contribution
+    )
     {
+        sample = createInvalidReSTIRLightSample();
         contribution = float3(0.f);
 
         if (!kUseEmissiveLights)
@@ -115,8 +243,8 @@ struct InitialCandidatePass
         if (!emissiveSampler.sampleLight(shadingPos, shadingNormal, true, sg, lightSample))
             return false;
 
-        const float3 Li = lightSample.pdf > 0.f ? lightSample.Le / lightSample.pdf : float3(0.f);
-        if (!any(Li > 0.f))
+        const float proposalPdf = (1.f / sourceCount) * lightSample.pdf;
+        if (!isfinite(proposalPdf) || proposalPdf <= 0.f)
             return false;
 
         const float3 rayOrigin = computeRayOrigin(shadingPos, shadingNormal);
@@ -133,8 +261,60 @@ struct InitialCandidatePass
         if (!rayQuery.traceVisibilityRay(ray))
             return false;
 
-        contribution = mi.eval(sd, dir, sg) * Li;
-        return any(contribution > 0.f);
+        float targetPdf = 0.f;
+        if (!evaluateCandidate(sd, mi, sg, dir, lightSample.Le, contribution, targetPdf))
+            return false;
+
+        sample.lightType = uint(ReSTIRLightType::Emissive);
+        sample.lightID = kInvalidReSTIRID;
+        sample.instanceID = kInvalidReSTIRID;
+        sample.primitiveID = lightSample.triangleIndex;
+        sample.posW = lightSample.posW;
+        sample.distance = distance;
+        sample.normalW = lightSample.normalW;
+        sample.pdf = proposalPdf;
+        sample.radiance = lightSample.Le;
+        sample.targetPdf = targetPdf;
+        return true;
+    }
+
+    bool sampleCandidate(
+        const float3 shadingPos,
+        const float3 shadingNormal,
+        const ShadingData sd,
+        const IMaterialInstance mi,
+        const uint sourceCount,
+        inout TinyUniformSampleGenerator sg,
+        out ReSTIRLightSample sample,
+        out float3 contribution
+    )
+    {
+        sample = createInvalidReSTIRLightSample();
+        contribution = float3(0.f);
+
+        if (sourceCount == 0u)
+            return false;
+
+        uint sourceChoice = min(uint(sampleNext1D(sg) * sourceCount), sourceCount - 1u);
+
+        if (gScene.getLightCount() > 0u)
+        {
+            if (sourceChoice == 0u)
+                return sampleAnalyticCandidate(shadingPos, shadingNormal, sd, mi, sourceCount, sg, sample, contribution);
+            --sourceChoice;
+        }
+
+        if (kUseEmissiveLights)
+        {
+            if (sourceChoice == 0u)
+                return sampleEmissiveCandidate(shadingPos, shadingNormal, sd, mi, sourceCount, sg, sample, contribution);
+            --sourceChoice;
+        }
+
+        if (kUseEnvLight && sourceChoice == 0u)
+            return sampleEnvCandidate(shadingPos, shadingNormal, sd, mi, sourceCount, sg, sample, contribution);
+
+        return false;
     }
 
     void execute(const uint2 pixel)
@@ -143,6 +323,10 @@ struct InitialCandidatePass
             return;
 
         float3 color = float3(0.f);
+        uint selectedLightID = kEncodedInvalidLightID;
+        float reservoirWSum = 0.f;
+        float reservoirM = 0.f;
+        float reservoirW = 0.f;
 
         ShadingData sd;
         if (loadShadingData(pixel, frameDim, gScene.camera, vbuffer, sd))
@@ -162,17 +346,45 @@ struct InitialCandidatePass
 
                 color = bsdfProperties.emission;
 
-                TinyUniformSampleGenerator sg = TinyUniformSampleGenerator(pixel, frameIndex);
+                const uint sourceCount = getCandidateSourceCount();
+                if (sourceCount > 0u && candidateCount > 0u)
+                {
+                    TinyUniformSampleGenerator sg = TinyUniformSampleGenerator(pixel, frameIndex);
 
-                float3 directContribution = float3(0.f);
-                if (sampleAnalyticDirect(shadingPos, shadingNormal, sd, mi, sg, directContribution))
-                    color += directContribution;
+                    ReSTIRReservoir reservoir = createEmptyReSTIRReservoir();
+                    reservoir.sourcePixel = int2(pixel);
+                    reservoir.sourceFrame = frameIndex;
+                    reservoir.age = 0u;
 
-                if (sampleEmissiveDirect(shadingPos, shadingNormal, sd, mi, sg, directContribution))
-                    color += directContribution;
+                    float3 selectedContribution = float3(0.f);
 
-                if (sampleEnvDirect(shadingPos, shadingNormal, sd, mi, sg, directContribution))
-                    color += directContribution;
+                    [loop]
+                    for (uint candidateIndex = 0u; candidateIndex < candidateCount; ++candidateIndex)
+                    {
+                        ReSTIRLightSample candidate = createInvalidReSTIRLightSample();
+                        float3 candidateContribution = float3(0.f);
+                        if (!sampleCandidate(shadingPos, shadingNormal, sd, mi, sourceCount, sg, candidate, candidateContribution))
+                            continue;
+
+                        const float candidateWeight = candidate.targetPdf / candidate.pdf;
+                        if (!isfinite(candidateWeight) || candidateWeight <= 0.f)
+                            continue;
+
+                        if (updateReSTIRReservoir(reservoir, candidate, candidateWeight, sampleNext1D(sg)))
+                            selectedContribution = candidateContribution;
+                    }
+
+                    if (reservoir.y.lightType != uint(ReSTIRLightType::Invalid))
+                    {
+                        finalizeReSTIRReservoir(reservoir, reservoir.y.targetPdf);
+                        color += selectedContribution * reservoir.W;
+
+                        selectedLightID = encodeSelectedLightID(reservoir.y);
+                        reservoirWSum = reservoir.wSum;
+                        reservoirM = reservoir.M;
+                        reservoirW = reservoir.W;
+                    }
+                }
             }
         }
         else
@@ -183,6 +395,10 @@ struct InitialCandidatePass
         }
 
         gOutput[pixel] = float4(color, 1.f);
+        gSelectedLightID[pixel] = selectedLightID;
+        gReservoirWSum[pixel] = reservoirWSum;
+        gReservoirM[pixel] = reservoirM;
+        gReservoirW[pixel] = reservoirW;
     }
 };
 

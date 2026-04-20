@@ -31,7 +31,13 @@
 
 namespace
 {
-const std::string kPrepareSurfaceDataFile = "RenderPasses/ReSTIR/GBufferPass.cs.slang";
+std::string resolveShaderPath(const std::filesystem::path& relativePath)
+{
+    const auto sourcePath = getProjectDirectory() / "Source" / relativePath;
+    return std::filesystem::exists(sourcePath) ? sourcePath.string() : relativePath.generic_string();
+}
+
+const std::string kPrepareSurfaceDataFile = resolveShaderPath("RenderPasses/ReSTIR/GBufferPass.cs.slang");
 const std::string kInputVBuffer = "vbuffer";
 const std::string kInputMotionVector = "mvec";
 

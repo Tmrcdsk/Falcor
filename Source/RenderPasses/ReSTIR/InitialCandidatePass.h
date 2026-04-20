@@ -64,5 +64,6 @@ private:
     std::unique_ptr<EnvMapSampler> mpEnvMapSampler;
     uint2 mFrameDim = {0, 0};
     uint32_t mFrameIndex = 0;
+    uint32_t mCandidateCount = 8;
     bool mGBufferAdjustShadingNormals = false;
 };
