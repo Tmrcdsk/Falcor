@@ -31,6 +31,35 @@ namespace
 {
 const char kInput[] = "input";
 const char kOutput[] = "output";
+const char kCanonicalLightData[] = "canonicalLightData";
+const char kCanonicalSamplePosDistance[] = "canonicalSamplePosDistance";
+const char kCanonicalSampleNormalPdf[] = "canonicalSampleNormalPdf";
+const char kCanonicalSampleRadianceTarget[] = "canonicalSampleRadianceTarget";
+const char kCanonicalReservoirWeights[] = "canonicalReservoirWeights";
+const char kCanonicalReservoirMetadata[] = "canonicalReservoirMetadata";
+const char kTemporalLightData[] = "temporalLightData";
+const char kTemporalSamplePosDistance[] = "temporalSamplePosDistance";
+const char kTemporalSampleNormalPdf[] = "temporalSampleNormalPdf";
+const char kTemporalSampleRadianceTarget[] = "temporalSampleRadianceTarget";
+const char kTemporalReservoirWeights[] = "temporalReservoirWeights";
+const char kTemporalReservoirMetadata[] = "temporalReservoirMetadata";
+
+struct ReservoirChannel
+{
+    const char* canonicalName;
+    const char* temporalName;
+    const char* desc;
+    ResourceFormat format;
+};
+
+const ReservoirChannel kReservoirChannels[] = {
+    {kCanonicalLightData, kTemporalLightData, "Reservoir selected sample identifiers", ResourceFormat::RGBA32Uint},
+    {kCanonicalSamplePosDistance, kTemporalSamplePosDistance, "Reservoir selected sample position and distance", ResourceFormat::RGBA32Float},
+    {kCanonicalSampleNormalPdf, kTemporalSampleNormalPdf, "Reservoir selected sample normal and proposal PDF", ResourceFormat::RGBA32Float},
+    {kCanonicalSampleRadianceTarget, kTemporalSampleRadianceTarget, "Reservoir selected sample radiance and target PDF", ResourceFormat::RGBA32Float},
+    {kCanonicalReservoirWeights, kTemporalReservoirWeights, "Reservoir wSum/W/M/cachedTargetPdf", ResourceFormat::RGBA32Float},
+    {kCanonicalReservoirMetadata, kTemporalReservoirMetadata, "Reservoir age/source frame/source pixel", ResourceFormat::RGBA32Uint},
+};
 } // namespace
 
 TemporalResamplingPass::TemporalResamplingPass(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice) {}
@@ -47,6 +76,16 @@ RenderPassReflection TemporalResamplingPass::reflect(const CompileData& compileD
     reflector.addOutput(kOutput, "Temporal resampling output.")
         .format(ResourceFormat::RGBA32Float)
         .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    for (const auto& channel : kReservoirChannels)
+    {
+        reflector.addInput(channel.canonicalName, channel.desc)
+            .format(channel.format)
+            .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+        reflector.addOutput(channel.temporalName, channel.desc)
+            .format(channel.format)
+            .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource)
+            .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    }
     return reflector;
 }
 
@@ -61,6 +100,19 @@ void TemporalResamplingPass::execute(RenderContext* pRenderContext, const Render
     }
 
     pRenderContext->blit(pInput->getSRV(), pOutput->getRTV());
+
+    for (const auto& channel : kReservoirChannels)
+    {
+        const auto& pCanonical = renderData.getTexture(channel.canonicalName);
+        const auto& pTemporal = renderData.getTexture(channel.temporalName);
+        if (!pCanonical || !pTemporal)
+        {
+            logWarning("TemporalResamplingPass::execute() - missing reservoir resource '{}' or '{}'.", channel.canonicalName, channel.temporalName);
+            return;
+        }
+
+        pRenderContext->copyResource(pTemporal.get(), pCanonical.get());
+    }
 }
 
 void TemporalResamplingPass::renderUI(Gui::Widgets& widget) {}

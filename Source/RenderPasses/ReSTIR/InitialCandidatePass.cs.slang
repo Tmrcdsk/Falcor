@@ -40,6 +40,12 @@ RWTexture2D<uint> gSelectedLightID;
 RWTexture2D<float> gReservoirWSum;
 RWTexture2D<float> gReservoirM;
 RWTexture2D<float> gReservoirW;
+RWTexture2D<uint4> gCanonicalLightData;
+RWTexture2D<float4> gCanonicalSamplePosDistance;
+RWTexture2D<float4> gCanonicalSampleNormalPdf;
+RWTexture2D<float4> gCanonicalSampleRadianceTarget;
+RWTexture2D<float4> gCanonicalReservoirWeights;
+RWTexture2D<uint4> gCanonicalReservoirMetadata;
 
 static const bool kUseEmissiveLights = USE_EMISSIVE_LIGHTS;
 static const bool kUseEnvLight = USE_ENV_LIGHT;
@@ -327,6 +333,7 @@ struct InitialCandidatePass
         float reservoirWSum = 0.f;
         float reservoirM = 0.f;
         float reservoirW = 0.f;
+        ReSTIRReservoir canonicalReservoir = createEmptyReSTIRReservoir();
 
         ShadingData sd;
         if (loadShadingData(pixel, frameDim, gScene.camera, vbuffer, sd))
@@ -383,6 +390,7 @@ struct InitialCandidatePass
                         reservoirWSum = reservoir.wSum;
                         reservoirM = reservoir.M;
                         reservoirW = reservoir.W;
+                        canonicalReservoir = reservoir;
                     }
                 }
             }
@@ -399,6 +407,27 @@ struct InitialCandidatePass
         gReservoirWSum[pixel] = reservoirWSum;
         gReservoirM[pixel] = reservoirM;
         gReservoirW[pixel] = reservoirW;
+        gCanonicalLightData[pixel] = uint4(
+            canonicalReservoir.y.lightType,
+            canonicalReservoir.y.lightID,
+            canonicalReservoir.y.instanceID,
+            canonicalReservoir.y.primitiveID
+        );
+        gCanonicalSamplePosDistance[pixel] = float4(canonicalReservoir.y.posW, canonicalReservoir.y.distance);
+        gCanonicalSampleNormalPdf[pixel] = float4(canonicalReservoir.y.normalW, canonicalReservoir.y.pdf);
+        gCanonicalSampleRadianceTarget[pixel] = float4(canonicalReservoir.y.radiance, canonicalReservoir.y.targetPdf);
+        gCanonicalReservoirWeights[pixel] = float4(
+            canonicalReservoir.wSum,
+            canonicalReservoir.W,
+            canonicalReservoir.M,
+            canonicalReservoir.cachedTargetPdf
+        );
+        gCanonicalReservoirMetadata[pixel] = uint4(
+            canonicalReservoir.age,
+            canonicalReservoir.sourceFrame,
+            uint(canonicalReservoir.sourcePixel.x),
+            uint(canonicalReservoir.sourcePixel.y)
+        );
     }
 };
 

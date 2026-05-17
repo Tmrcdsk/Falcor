@@ -580,3 +580,130 @@ review 当前阶段代码时，建议优先确认下面这些点。
 `把 initial candidate generation + reservoir selection 这一层正式落成代码，并把它做成了可 review、可调试、可继续扩展的接口层。`
 
 这意味着后续 temporal/spatial/final shading 的工作，可以建立在一个已经被单元测试和集成测试验证过的基础之上，而不是继续在 placeholder pass 上叠逻辑。
+ 
+---
+
+## Cross-pass canonical reservoir export
+
+The M03 preparation step exports the selected current-frame reservoir from `InitialCandidatePass` as explicit full-resolution textures. This is still part of the initial RIS/canonical sample stage; it does not implement history lookup or temporal reuse.
+
+### InitialCandidatePass outputs
+
+`InitialCandidatePass` now writes these reservoir/state textures in addition to the visible color output and the existing four debug outputs:
+
+- `canonicalLightData`: `RGBA32Uint`
+  - `x = y.lightType`
+  - `y = y.lightID`
+  - `z = y.instanceID`
+  - `w = y.primitiveID`
+- `canonicalSamplePosDistance`: `RGBA32Float`
+  - `xyz = y.posW`
+  - `w = y.distance`
+- `canonicalSampleNormalPdf`: `RGBA32Float`
+  - `xyz = y.normalW`
+  - `w = y.pdf`
+- `canonicalSampleRadianceTarget`: `RGBA32Float`
+  - `xyz = y.radiance`
+  - `w = y.targetPdf`
+- `canonicalReservoirWeights`: `RGBA32Float`
+  - `x = reservoir.wSum`
+  - `y = reservoir.W`
+  - `z = reservoir.M`
+  - `w = reservoir.cachedTargetPdf`
+- `canonicalReservoirMetadata`: `RGBA32Uint`
+  - `x = reservoir.age`
+  - `y = reservoir.sourceFrame`
+  - `z = uint(reservoir.sourcePixel.x)`
+  - `w = uint(reservoir.sourcePixel.y)`
+
+Invalid pixels use `createEmptyReSTIRReservoir()`. Their light type is `Invalid`, weight fields are zero, and invalid source pixels are stored through the unsigned representation of `-1`.
+
+The existing debug outputs remain the correctness contract for quick inspection:
+
+- `selectedLightID`
+- `reservoirWSum`
+- `reservoirM`
+- `reservoirW`
+
+The new canonical textures are the cross-pass data contract. The debug outputs are retained because they are compact and easier to inspect in tests and Mogwai.
+
+### TemporalResamplingPass pass-through contract
+
+`TemporalResamplingPass` now consumes the canonical reservoir textures and forwards them unchanged to stage-specific temporal outputs:
+
+- `canonicalLightData -> temporalLightData`
+- `canonicalSamplePosDistance -> temporalSamplePosDistance`
+- `canonicalSampleNormalPdf -> temporalSampleNormalPdf`
+- `canonicalSampleRadianceTarget -> temporalSampleRadianceTarget`
+- `canonicalReservoirWeights -> temporalReservoirWeights`
+- `canonicalReservoirMetadata -> temporalReservoirMetadata`
+
+This pass-through is intentional. The pass does not yet:
+
+- allocate previous-frame history,
+- reproject through motion vectors,
+- run depth/normal/object validity checks,
+- merge canonical and history reservoirs,
+- modify `age`, `sourceFrame`, `sourcePixel`, `wSum`, `W`, or `M`.
+
+This keeps the current-frame canonical reservoir separate from the future temporally reused reservoir while giving later M03 work a concrete resource boundary to consume.
+
+### Render graph wiring
+
+`scripts/ReSTIRDI.py` connects the six canonical outputs from `InitialCandidatePass` into `TemporalResamplingPass` and marks both canonical and temporal reservoir resources as graph outputs for debugging.
+
+The current graph path is therefore:
+
+```text
+InitialCandidatePass.canonical* -> TemporalResamplingPass.canonical*
+TemporalResamplingPass.temporal* -> graph debug outputs
+```
+
+Color still follows the existing pass-through chain:
+
+```text
+InitialCandidatePass.output -> TemporalResamplingPass.output -> SpatialResamplingPass.output -> FinalShadingPass.output
+```
+
+### Validation
+
+Validated commands:
+
+```powershell
+& 'D:\vs\MSBuild\Current\Bin\amd64\MSBuild.exe' 'E:\GithubProject\Falcor\build\windows-vs2022\Source\RenderPasses\ReSTIR\ReSTIR.vcxproj' /t:Build '/p:Configuration=Release;Platform=x64' /m
+```
+
+Result: passed.
+
+```powershell
+& 'D:\vs\MSBuild\Current\Bin\amd64\MSBuild.exe' 'E:\GithubProject\Falcor\build\windows-vs2022\Source\Tools\FalcorTest\FalcorTest.vcxproj' /t:Build '/p:Configuration=Release;Platform=x64' /m
+```
+
+Result: passed after rerunning outside the sandbox because MSBuild needed access to `C:\Users\Lin\AppData\Local\Microsoft SDKs`.
+
+```powershell
+build\windows-vs2022\bin\Release\FalcorTest.exe --test-case ReSTIRReservoirDebugOutputs
+```
+
+Result: passed on D3D12 and Vulkan.
+
+```powershell
+build\windows-vs2022\bin\Release\FalcorTest.exe --test-case ReSTIRInitialCandidatePassIntegration
+```
+
+Result: passed on D3D12 and Vulkan. The test now also checks that canonical light type and `wSum/W/M` match the established debug outputs.
+
+```powershell
+build\windows-vs2022\bin\Release\FalcorTest.exe --test-case ReSTIRTemporalReservoirPassthrough
+```
+
+Result: passed on D3D12 and Vulkan. This test checks that temporal reservoir outputs match the canonical inputs while temporal merge is still disabled.
+
+### Next recommended task
+
+Start the smallest M03 temporal reuse slice:
+
+1. Add previous-frame history storage for the temporal reservoir/state.
+2. Use motion vectors to compute the previous-frame pixel.
+3. Add a reprojection-success debug output.
+4. Validate history resource lifetime before adding reservoir merge.

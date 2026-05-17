@@ -56,6 +56,12 @@ const ChannelList kOutputChannels = {
     {"reservoirWSum", "gReservoirWSum", "Reservoir running weight sum", false /* optional */, ResourceFormat::R32Float},
     {"reservoirM", "gReservoirM", "Reservoir effective sample count", false /* optional */, ResourceFormat::R32Float},
     {"reservoirW", "gReservoirW", "Reservoir final contribution weight", false /* optional */, ResourceFormat::R32Float},
+    {"canonicalLightData", "gCanonicalLightData", "Canonical reservoir selected sample identifiers", false /* optional */, ResourceFormat::RGBA32Uint},
+    {"canonicalSamplePosDistance", "gCanonicalSamplePosDistance", "Canonical reservoir selected sample position and distance", false /* optional */, ResourceFormat::RGBA32Float},
+    {"canonicalSampleNormalPdf", "gCanonicalSampleNormalPdf", "Canonical reservoir selected sample normal and proposal PDF", false /* optional */, ResourceFormat::RGBA32Float},
+    {"canonicalSampleRadianceTarget", "gCanonicalSampleRadianceTarget", "Canonical reservoir selected sample radiance and target PDF", false /* optional */, ResourceFormat::RGBA32Float},
+    {"canonicalReservoirWeights", "gCanonicalReservoirWeights", "Canonical reservoir wSum/W/M/cachedTargetPdf", false /* optional */, ResourceFormat::RGBA32Float},
+    {"canonicalReservoirMetadata", "gCanonicalReservoirMetadata", "Canonical reservoir age/source frame/source pixel", false /* optional */, ResourceFormat::RGBA32Uint},
 };
 } // namespace
 

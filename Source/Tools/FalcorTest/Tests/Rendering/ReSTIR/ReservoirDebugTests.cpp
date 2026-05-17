@@ -54,6 +54,20 @@ struct InitialCandidateOutputs
     std::vector<float> reservoirWSum;
     std::vector<float> reservoirM;
     std::vector<float> reservoirW;
+    std::vector<uint4> canonicalLightData;
+    std::vector<float4> canonicalReservoirWeights;
+
+    size_t getPixelCount() const { return size_t(width) * size_t(height); }
+};
+
+struct TemporalReservoirOutputs
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint4> canonicalLightData;
+    std::vector<float4> canonicalReservoirWeights;
+    std::vector<uint4> temporalLightData;
+    std::vector<float4> temporalReservoirWeights;
 
     size_t getPixelCount() const { return size_t(width) * size_t(height); }
 };
@@ -62,6 +76,25 @@ void expectNear(GPUUnitTestContext& ctx, float actual, float expected, float eps
 {
     EXPECT_GE(actual, expected - epsilon) << label << " i = " << i;
     EXPECT_LE(actual, expected + epsilon) << label << " i = " << i;
+}
+
+void expectFloat4Near(GPUUnitTestContext& ctx, const float4& actual, const float4& expected, float epsilon, const char* label, uint32_t i)
+{
+    expectNear(ctx, actual.x, expected.x, epsilon, label, i);
+    expectNear(ctx, actual.y, expected.y, epsilon, label, i);
+    expectNear(ctx, actual.z, expected.z, epsilon, label, i);
+    expectNear(ctx, actual.w, expected.w, epsilon, label, i);
+}
+
+uint32_t expectedLightTypeFromEncodedID(uint32_t selectedLightID)
+{
+    if (selectedLightID == 0u)
+        return 0u;
+    if ((selectedLightID & 0x80000000u) != 0u)
+        return 3u;
+    if ((selectedLightID & 0x40000000u) != 0u)
+        return 2u;
+    return 1u;
 }
 
 template<typename T>
@@ -131,6 +164,57 @@ ref<RenderGraph> createInitialCandidateGraph(const ref<Device>& pDevice, uint32_
     pGraph->markOutput("InitialCandidatePass.reservoirWSum");
     pGraph->markOutput("InitialCandidatePass.reservoirM");
     pGraph->markOutput("InitialCandidatePass.reservoirW");
+    pGraph->markOutput("InitialCandidatePass.canonicalLightData");
+    pGraph->markOutput("InitialCandidatePass.canonicalReservoirWeights");
+
+    return pGraph;
+}
+
+ref<RenderGraph> createTemporalPassthroughGraph(const ref<Device>& pDevice, uint32_t candidateCount)
+{
+    ref<RenderGraph> pGraph = RenderGraph::create(pDevice, "ReSTIRTemporalReservoirPassthrough");
+
+    Properties vbufferProps;
+    vbufferProps["useAlphaTest"] = true;
+
+    Properties initialCandidateProps;
+    initialCandidateProps["candidateCount"] = candidateCount;
+
+    ref<RenderPass> pVBuffer = RenderPass::create("VBufferRT", pDevice, vbufferProps);
+    ref<RenderPass> pGBuffer = RenderPass::create("GBufferPass", pDevice);
+    ref<RenderPass> pInitialCandidate = RenderPass::create("InitialCandidatePass", pDevice, initialCandidateProps);
+    ref<RenderPass> pTemporal = RenderPass::create("TemporalResamplingPass", pDevice);
+
+    FALCOR_CHECK(pVBuffer, "Could not create render pass 'VBufferRT'.");
+    FALCOR_CHECK(pGBuffer, "Could not create render pass 'GBufferPass'.");
+    FALCOR_CHECK(pInitialCandidate, "Could not create render pass 'InitialCandidatePass'.");
+    FALCOR_CHECK(pTemporal, "Could not create render pass 'TemporalResamplingPass'.");
+
+    pGraph->addPass(pVBuffer, "VBufferRT");
+    pGraph->addPass(pGBuffer, "GBufferPass");
+    pGraph->addPass(pInitialCandidate, "InitialCandidatePass");
+    pGraph->addPass(pTemporal, "TemporalResamplingPass");
+
+    pGraph->addEdge("VBufferRT.vbuffer", "GBufferPass.vbuffer");
+    pGraph->addEdge("VBufferRT.vbuffer", "InitialCandidatePass.vbuffer");
+    pGraph->addEdge("GBufferPass.posW", "InitialCandidatePass.posW");
+    pGraph->addEdge("GBufferPass.normW", "InitialCandidatePass.normW");
+    pGraph->addEdge("GBufferPass.depth", "InitialCandidatePass.depth");
+    pGraph->addEdge("GBufferPass.diffuseOpacity", "InitialCandidatePass.diffuseOpacity");
+    pGraph->addEdge("GBufferPass.specRough", "InitialCandidatePass.specRough");
+    pGraph->addEdge("GBufferPass.viewW", "InitialCandidatePass.viewW");
+    pGraph->addEdge("InitialCandidatePass.output", "TemporalResamplingPass.input");
+    pGraph->addEdge("InitialCandidatePass.canonicalLightData", "TemporalResamplingPass.canonicalLightData");
+    pGraph->addEdge("InitialCandidatePass.canonicalSamplePosDistance", "TemporalResamplingPass.canonicalSamplePosDistance");
+    pGraph->addEdge("InitialCandidatePass.canonicalSampleNormalPdf", "TemporalResamplingPass.canonicalSampleNormalPdf");
+    pGraph->addEdge("InitialCandidatePass.canonicalSampleRadianceTarget", "TemporalResamplingPass.canonicalSampleRadianceTarget");
+    pGraph->addEdge("InitialCandidatePass.canonicalReservoirWeights", "TemporalResamplingPass.canonicalReservoirWeights");
+    pGraph->addEdge("InitialCandidatePass.canonicalReservoirMetadata", "TemporalResamplingPass.canonicalReservoirMetadata");
+
+    pGraph->markOutput("InitialCandidatePass.canonicalLightData");
+    pGraph->markOutput("InitialCandidatePass.canonicalReservoirWeights");
+    pGraph->markOutput("TemporalResamplingPass.temporalLightData");
+    pGraph->markOutput("TemporalResamplingPass.temporalReservoirWeights");
 
     return pGraph;
 }
@@ -154,6 +238,34 @@ InitialCandidateOutputs runInitialCandidatePassIntegration(GPUUnitTestContext& c
     outputs.reservoirWSum = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.reservoirWSum"));
     outputs.reservoirM = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.reservoirM"));
     outputs.reservoirW = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.reservoirW"));
+    outputs.canonicalLightData = readTextureData<uint4>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.canonicalLightData"));
+    outputs.canonicalReservoirWeights =
+        readTextureData<float4>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.canonicalReservoirWeights"));
+
+    return outputs;
+}
+
+TemporalReservoirOutputs runTemporalReservoirPassthrough(GPUUnitTestContext& ctx, const ref<Scene>& pScene, uint32_t candidateCount)
+{
+    constexpr uint32_t kWidth = 64;
+    constexpr uint32_t kHeight = 64;
+
+    ref<RenderGraph> pGraph = createTemporalPassthroughGraph(ctx.getDevice(), candidateCount);
+    ref<Fbo> pTargetFbo = Fbo::create2D(ctx.getDevice(), kWidth, kHeight, ResourceFormat::BGRA8Unorm);
+
+    pGraph->setScene(pScene);
+    pGraph->onResize(pTargetFbo.get());
+    pGraph->execute(ctx.getRenderContext());
+
+    TemporalReservoirOutputs outputs;
+    outputs.width = kWidth;
+    outputs.height = kHeight;
+    outputs.canonicalLightData = readTextureData<uint4>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.canonicalLightData"));
+    outputs.canonicalReservoirWeights =
+        readTextureData<float4>(ctx.getRenderContext(), pGraph->getOutput("InitialCandidatePass.canonicalReservoirWeights"));
+    outputs.temporalLightData = readTextureData<uint4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalLightData"));
+    outputs.temporalReservoirWeights =
+        readTextureData<float4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalReservoirWeights"));
 
     return outputs;
 }
@@ -220,6 +332,8 @@ GPU_TEST(ReSTIRInitialCandidatePassIntegration)
             const float reservoirWSum = outputs[run].reservoirWSum[pixel];
             const float reservoirW = outputs[run].reservoirW[pixel];
             const uint32_t selectedLightID = outputs[run].selectedLightIDs[pixel];
+            const uint4 canonicalLightData = outputs[run].canonicalLightData[pixel];
+            const float4 canonicalReservoirWeights = outputs[run].canonicalReservoirWeights[pixel];
 
             EXPECT_TRUE(std::isfinite(reservoirM)) << "pixel = " << pixel << ", run = " << run;
             EXPECT_TRUE(std::isfinite(reservoirWSum)) << "pixel = " << pixel << ", run = " << run;
@@ -230,6 +344,10 @@ GPU_TEST(ReSTIRInitialCandidatePassIntegration)
             EXPECT_GE(reservoirWSum, -kEpsilon) << "pixel = " << pixel << ", run = " << run;
             EXPECT_GE(reservoirW, -kEpsilon) << "pixel = " << pixel << ", run = " << run;
             expectNear(ctx, reservoirM, std::round(reservoirM), kEpsilon, "reservoirMInteger", uint32_t(pixel));
+            EXPECT_EQ(canonicalLightData.x, expectedLightTypeFromEncodedID(selectedLightID)) << "pixel = " << pixel << ", run = " << run;
+            expectNear(ctx, canonicalReservoirWeights.x, reservoirWSum, kEpsilon, "canonicalWSum", uint32_t(pixel));
+            expectNear(ctx, canonicalReservoirWeights.y, reservoirW, kEpsilon, "canonicalW", uint32_t(pixel));
+            expectNear(ctx, canonicalReservoirWeights.z, reservoirM, kEpsilon, "canonicalM", uint32_t(pixel));
 
             if (reservoirM > 0.5f)
             {
@@ -273,5 +391,36 @@ GPU_TEST(ReSTIRInitialCandidatePassIntegration)
     EXPECT_GT(emissiveSelectionCount, 0u) << "Tutorial scene should exercise emissive-light selection.";
     EXPECT_GE(changedSelectionCount, std::max<size_t>(16u, validPixelCount / 100))
         << "Increasing candidateCount should change the selected light on a noticeable set of pixels.";
+}
+
+GPU_TEST(ReSTIRTemporalReservoirPassthrough)
+{
+    PluginManager::instance().loadPluginByName("PythonImporter");
+    PluginManager::instance().loadPluginByName("GBuffer");
+    PluginManager::instance().loadPluginByName("ReSTIR");
+
+    ref<Scene> pScene = loadIntegrationScene(ctx);
+    ASSERT_TRUE(pScene != nullptr);
+
+    const TemporalReservoirOutputs outputs = runTemporalReservoirPassthrough(ctx, pScene, 8u);
+    const size_t pixelCount = outputs.getPixelCount();
+    ASSERT_GT(pixelCount, 0);
+
+    constexpr float kEpsilon = 1e-6f;
+    for (size_t pixel = 0; pixel < pixelCount; ++pixel)
+    {
+        EXPECT_EQ(outputs.temporalLightData[pixel].x, outputs.canonicalLightData[pixel].x) << "pixel = " << pixel;
+        EXPECT_EQ(outputs.temporalLightData[pixel].y, outputs.canonicalLightData[pixel].y) << "pixel = " << pixel;
+        EXPECT_EQ(outputs.temporalLightData[pixel].z, outputs.canonicalLightData[pixel].z) << "pixel = " << pixel;
+        EXPECT_EQ(outputs.temporalLightData[pixel].w, outputs.canonicalLightData[pixel].w) << "pixel = " << pixel;
+        expectFloat4Near(
+            ctx,
+            outputs.temporalReservoirWeights[pixel],
+            outputs.canonicalReservoirWeights[pixel],
+            kEpsilon,
+            "temporalReservoirWeights",
+            uint32_t(pixel)
+        );
+    }
 }
 } // namespace Falcor
