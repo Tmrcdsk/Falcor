@@ -40,7 +40,17 @@ const std::string kTemporalResamplingFile = resolveShaderPath("RenderPasses/ReST
 const char kInput[] = "input";
 const char kOutput[] = "output";
 const char kMotionVec[] = "motionVec";
+const char kPosW[] = "posW";
+const char kNormW[] = "normW";
+const char kDepth[] = "depth";
+const char kInstanceID[] = "instanceID";
+const char kPrimitiveID[] = "primitiveID";
 const char kReprojectionSuccess[] = "reprojectionSuccess";
+const char kDepthValidity[] = "depthValidity";
+const char kNormalValidity[] = "normalValidity";
+const char kObjectValidity[] = "objectValidity";
+const char kDisocclusionRejected[] = "disocclusionRejected";
+const char kTemporalValidity[] = "temporalValidity";
 
 const char kCanonicalLightData[] = "canonicalLightData";
 const char kCanonicalSamplePosDistance[] = "canonicalSamplePosDistance";
@@ -73,6 +83,7 @@ const ReservoirChannel kReservoirChannels[] = {
 };
 
 const ResourceBindFlags kHistoryBindFlags = ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess;
+const ResourceBindFlags kDebugBindFlags = ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource;
 } // namespace
 
 TemporalResamplingPass::TemporalResamplingPass(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice) {}
@@ -89,14 +100,49 @@ RenderPassReflection TemporalResamplingPass::reflect(const CompileData& compileD
     reflector.addInput(kMotionVec, "Motion vectors used to locate previous-frame reservoir history.")
         .format(ResourceFormat::RG32Float)
         .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addInput(kPosW, "Current world-space position for temporal history validation.")
+        .format(ResourceFormat::RGBA32Float)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addInput(kNormW, "Current world-space normal for temporal history validation.")
+        .format(ResourceFormat::RGBA32Float)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addInput(kDepth, "Current linear camera depth for temporal history validation.")
+        .format(ResourceFormat::R32Float)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addInput(kInstanceID, "Current instance ID for temporal history validation.")
+        .format(ResourceFormat::R32Uint)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addInput(kPrimitiveID, "Current primitive ID for temporal history validation.")
+        .format(ResourceFormat::R32Uint)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
 
     reflector.addOutput(kOutput, "Temporal resampling output.")
         .format(ResourceFormat::RGBA32Float)
-        .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource)
+        .bindFlags(kDebugBindFlags)
         .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
     reflector.addOutput(kReprojectionSuccess, "First temporal debug mask: valid previous-frame reprojected reservoir exists.")
         .format(ResourceFormat::R32Float)
-        .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource)
+        .bindFlags(kDebugBindFlags)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addOutput(kDepthValidity, "Temporal debug mask: reprojected history depth is compatible with current depth.")
+        .format(ResourceFormat::R32Float)
+        .bindFlags(kDebugBindFlags)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addOutput(kNormalValidity, "Temporal debug mask: reprojected history normal is compatible with current normal.")
+        .format(ResourceFormat::R32Float)
+        .bindFlags(kDebugBindFlags)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addOutput(kObjectValidity, "Temporal debug mask: reprojected history instance and primitive IDs match the current surface.")
+        .format(ResourceFormat::R32Float)
+        .bindFlags(kDebugBindFlags)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addOutput(kDisocclusionRejected, "Temporal debug mask: reprojection succeeded but depth compatibility rejected history.")
+        .format(ResourceFormat::R32Float)
+        .bindFlags(kDebugBindFlags)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addOutput(kTemporalValidity, "Temporal debug mask: all current M03 validity checks pass.")
+        .format(ResourceFormat::R32Float)
+        .bindFlags(kDebugBindFlags)
         .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
 
     for (const auto& channel : kReservoirChannels)
@@ -124,6 +170,11 @@ void TemporalResamplingPass::compile(RenderContext* pRenderContext, const Compil
         mpPrevTemporalSampleRadianceTarget = nullptr;
         mpPrevTemporalReservoirWeights = nullptr;
         mpPrevTemporalReservoirMetadata = nullptr;
+        mpPrevPosW = nullptr;
+        mpPrevNormW = nullptr;
+        mpPrevDepth = nullptr;
+        mpPrevInstanceID = nullptr;
+        mpPrevPrimitiveID = nullptr;
     }
 }
 
@@ -134,6 +185,12 @@ void TemporalResamplingPass::execute(RenderContext* pRenderContext, const Render
         if (auto pOutput = renderData.getTexture(kOutput)) pRenderContext->clearUAV(pOutput->getUAV().get(), float4(0.f));
         if (auto pReprojectionSuccess = renderData.getTexture(kReprojectionSuccess))
             pRenderContext->clearUAV(pReprojectionSuccess->getUAV().get(), float4(0.f));
+        if (auto pDepthValidity = renderData.getTexture(kDepthValidity)) pRenderContext->clearUAV(pDepthValidity->getUAV().get(), float4(0.f));
+        if (auto pNormalValidity = renderData.getTexture(kNormalValidity)) pRenderContext->clearUAV(pNormalValidity->getUAV().get(), float4(0.f));
+        if (auto pObjectValidity = renderData.getTexture(kObjectValidity)) pRenderContext->clearUAV(pObjectValidity->getUAV().get(), float4(0.f));
+        if (auto pDisocclusionRejected = renderData.getTexture(kDisocclusionRejected))
+            pRenderContext->clearUAV(pDisocclusionRejected->getUAV().get(), float4(0.f));
+        if (auto pTemporalValidity = renderData.getTexture(kTemporalValidity)) pRenderContext->clearUAV(pTemporalValidity->getUAV().get(), float4(0.f));
         return;
     }
 
@@ -149,10 +206,21 @@ void TemporalResamplingPass::execute(RenderContext* pRenderContext, const Render
     const auto& pInput = renderData.getTexture(kInput);
     const auto& pOutput = renderData.getTexture(kOutput);
     const auto& pMotionVec = renderData.getTexture(kMotionVec);
+    const auto& pPosW = renderData.getTexture(kPosW);
+    const auto& pNormW = renderData.getTexture(kNormW);
+    const auto& pDepth = renderData.getTexture(kDepth);
+    const auto& pInstanceID = renderData.getTexture(kInstanceID);
+    const auto& pPrimitiveID = renderData.getTexture(kPrimitiveID);
     const auto& pReprojectionSuccess = renderData.getTexture(kReprojectionSuccess);
-    if (!pInput || !pOutput || !pMotionVec || !pReprojectionSuccess)
+    const auto& pDepthValidity = renderData.getTexture(kDepthValidity);
+    const auto& pNormalValidity = renderData.getTexture(kNormalValidity);
+    const auto& pObjectValidity = renderData.getTexture(kObjectValidity);
+    const auto& pDisocclusionRejected = renderData.getTexture(kDisocclusionRejected);
+    const auto& pTemporalValidity = renderData.getTexture(kTemporalValidity);
+    if (!pInput || !pOutput || !pMotionVec || !pPosW || !pNormW || !pDepth || !pInstanceID || !pPrimitiveID || !pReprojectionSuccess ||
+        !pDepthValidity || !pNormalValidity || !pObjectValidity || !pDisocclusionRejected || !pTemporalValidity)
     {
-        logWarning("TemporalResamplingPass::execute() - missing color, motion vector, or reprojection output resource.");
+        logWarning("TemporalResamplingPass::execute() - missing color, surface, motion vector, or temporal validity resource.");
         return;
     }
 
@@ -160,12 +228,27 @@ void TemporalResamplingPass::execute(RenderContext* pRenderContext, const Render
     auto var = rootVar["gTemporalResamplingPass"];
     var["inputColor"] = pInput;
     var["motionVec"] = pMotionVec;
+    var["posW"] = pPosW;
+    var["normW"] = pNormW;
+    var["depth"] = pDepth;
+    var["instanceID"] = pInstanceID;
+    var["primitiveID"] = pPrimitiveID;
     var["prevTemporalLightData"] = mpPrevTemporalLightData;
+    var["prevPosW"] = mpPrevPosW;
+    var["prevNormW"] = mpPrevNormW;
+    var["prevDepth"] = mpPrevDepth;
+    var["prevInstanceID"] = mpPrevInstanceID;
+    var["prevPrimitiveID"] = mpPrevPrimitiveID;
     var["frameDim"] = mFrameDim;
     var["hasHistory"] = mHasHistory ? 1u : 0u;
 
     rootVar["gOutput"] = pOutput;
     rootVar["gReprojectionSuccess"] = pReprojectionSuccess;
+    rootVar["gDepthValidity"] = pDepthValidity;
+    rootVar["gNormalValidity"] = pNormalValidity;
+    rootVar["gObjectValidity"] = pObjectValidity;
+    rootVar["gDisocclusionRejected"] = pDisocclusionRejected;
+    rootVar["gTemporalValidity"] = pTemporalValidity;
 
     for (const auto& channel : kReservoirChannels)
     {
@@ -220,6 +303,11 @@ void TemporalResamplingPass::prepareHistoryTextures(RenderContext* pRenderContex
     createHistoryTexture(mpPrevTemporalSampleRadianceTarget, ResourceFormat::RGBA32Float);
     createHistoryTexture(mpPrevTemporalReservoirWeights, ResourceFormat::RGBA32Float);
     createHistoryTexture(mpPrevTemporalReservoirMetadata, ResourceFormat::RGBA32Uint);
+    createHistoryTexture(mpPrevPosW, ResourceFormat::RGBA32Float);
+    createHistoryTexture(mpPrevNormW, ResourceFormat::RGBA32Float);
+    createHistoryTexture(mpPrevDepth, ResourceFormat::R32Float);
+    createHistoryTexture(mpPrevInstanceID, ResourceFormat::R32Uint);
+    createHistoryTexture(mpPrevPrimitiveID, ResourceFormat::R32Uint);
 }
 
 void TemporalResamplingPass::updateHistory(RenderContext* pRenderContext, const RenderData& renderData)
@@ -230,5 +318,10 @@ void TemporalResamplingPass::updateHistory(RenderContext* pRenderContext, const 
     pRenderContext->copyResource(mpPrevTemporalSampleRadianceTarget.get(), renderData.getTexture(kTemporalSampleRadianceTarget).get());
     pRenderContext->copyResource(mpPrevTemporalReservoirWeights.get(), renderData.getTexture(kTemporalReservoirWeights).get());
     pRenderContext->copyResource(mpPrevTemporalReservoirMetadata.get(), renderData.getTexture(kTemporalReservoirMetadata).get());
+    pRenderContext->copyResource(mpPrevPosW.get(), renderData.getTexture(kPosW).get());
+    pRenderContext->copyResource(mpPrevNormW.get(), renderData.getTexture(kNormW).get());
+    pRenderContext->copyResource(mpPrevDepth.get(), renderData.getTexture(kDepth).get());
+    pRenderContext->copyResource(mpPrevInstanceID.get(), renderData.getTexture(kInstanceID).get());
+    pRenderContext->copyResource(mpPrevPrimitiveID.get(), renderData.getTexture(kPrimitiveID).get());
     mHasHistory = true;
 }

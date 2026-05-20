@@ -69,4 +69,10 @@ private:
     ref<Texture> mpPrevTemporalSampleRadianceTarget;
     ref<Texture> mpPrevTemporalReservoirWeights;
     ref<Texture> mpPrevTemporalReservoirMetadata;
+
+    ref<Texture> mpPrevPosW;
+    ref<Texture> mpPrevNormW;
+    ref<Texture> mpPrevDepth;
+    ref<Texture> mpPrevInstanceID;
+    ref<Texture> mpPrevPrimitiveID;
 };

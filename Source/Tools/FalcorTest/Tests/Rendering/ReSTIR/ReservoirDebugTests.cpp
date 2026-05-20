@@ -70,6 +70,16 @@ struct TemporalReservoirOutputs
     std::vector<float4> temporalReservoirWeights;
     std::vector<float> firstFrameReprojectionSuccess;
     std::vector<float> secondFrameReprojectionSuccess;
+    std::vector<float> firstFrameDepthValidity;
+    std::vector<float> secondFrameDepthValidity;
+    std::vector<float> firstFrameNormalValidity;
+    std::vector<float> secondFrameNormalValidity;
+    std::vector<float> firstFrameObjectValidity;
+    std::vector<float> secondFrameObjectValidity;
+    std::vector<float> firstFrameDisocclusionRejected;
+    std::vector<float> secondFrameDisocclusionRejected;
+    std::vector<float> firstFrameTemporalValidity;
+    std::vector<float> secondFrameTemporalValidity;
 
     size_t getPixelCount() const { return size_t(width) * size_t(height); }
 };
@@ -214,12 +224,22 @@ ref<RenderGraph> createTemporalPassthroughGraph(const ref<Device>& pDevice, uint
     pGraph->addEdge("InitialCandidatePass.canonicalReservoirWeights", "TemporalResamplingPass.canonicalReservoirWeights");
     pGraph->addEdge("InitialCandidatePass.canonicalReservoirMetadata", "TemporalResamplingPass.canonicalReservoirMetadata");
     pGraph->addEdge("GBufferPass.motionVec", "TemporalResamplingPass.motionVec");
+    pGraph->addEdge("GBufferPass.posW", "TemporalResamplingPass.posW");
+    pGraph->addEdge("GBufferPass.normW", "TemporalResamplingPass.normW");
+    pGraph->addEdge("GBufferPass.depth", "TemporalResamplingPass.depth");
+    pGraph->addEdge("GBufferPass.instanceID", "TemporalResamplingPass.instanceID");
+    pGraph->addEdge("GBufferPass.primitiveID", "TemporalResamplingPass.primitiveID");
 
     pGraph->markOutput("InitialCandidatePass.canonicalLightData");
     pGraph->markOutput("InitialCandidatePass.canonicalReservoirWeights");
     pGraph->markOutput("TemporalResamplingPass.temporalLightData");
     pGraph->markOutput("TemporalResamplingPass.temporalReservoirWeights");
     pGraph->markOutput("TemporalResamplingPass.reprojectionSuccess");
+    pGraph->markOutput("TemporalResamplingPass.depthValidity");
+    pGraph->markOutput("TemporalResamplingPass.normalValidity");
+    pGraph->markOutput("TemporalResamplingPass.objectValidity");
+    pGraph->markOutput("TemporalResamplingPass.disocclusionRejected");
+    pGraph->markOutput("TemporalResamplingPass.temporalValidity");
 
     return pGraph;
 }
@@ -264,6 +284,16 @@ TemporalReservoirOutputs runTemporalReservoirPassthrough(GPUUnitTestContext& ctx
 
     std::vector<float> firstFrameReprojectionSuccess =
         readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.reprojectionSuccess"));
+    std::vector<float> firstFrameDepthValidity =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.depthValidity"));
+    std::vector<float> firstFrameNormalValidity =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.normalValidity"));
+    std::vector<float> firstFrameObjectValidity =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.objectValidity"));
+    std::vector<float> firstFrameDisocclusionRejected =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.disocclusionRejected"));
+    std::vector<float> firstFrameTemporalValidity =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalValidity"));
 
     pGraph->execute(ctx.getRenderContext());
 
@@ -279,6 +309,17 @@ TemporalReservoirOutputs runTemporalReservoirPassthrough(GPUUnitTestContext& ctx
     outputs.firstFrameReprojectionSuccess = std::move(firstFrameReprojectionSuccess);
     outputs.secondFrameReprojectionSuccess =
         readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.reprojectionSuccess"));
+    outputs.firstFrameDepthValidity = std::move(firstFrameDepthValidity);
+    outputs.secondFrameDepthValidity = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.depthValidity"));
+    outputs.firstFrameNormalValidity = std::move(firstFrameNormalValidity);
+    outputs.secondFrameNormalValidity = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.normalValidity"));
+    outputs.firstFrameObjectValidity = std::move(firstFrameObjectValidity);
+    outputs.secondFrameObjectValidity = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.objectValidity"));
+    outputs.firstFrameDisocclusionRejected = std::move(firstFrameDisocclusionRejected);
+    outputs.secondFrameDisocclusionRejected =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.disocclusionRejected"));
+    outputs.firstFrameTemporalValidity = std::move(firstFrameTemporalValidity);
+    outputs.secondFrameTemporalValidity = readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalValidity"));
 
     return outputs;
 }
@@ -422,6 +463,8 @@ GPU_TEST(ReSTIRTemporalReservoirPassthrough)
     constexpr float kEpsilon = 1e-6f;
     size_t firstFrameAcceptedCount = 0;
     size_t secondFrameAcceptedCount = 0;
+    size_t firstFrameTemporalValidCount = 0;
+    size_t secondFrameTemporalValidCount = 0;
     for (size_t pixel = 0; pixel < pixelCount; ++pixel)
     {
         EXPECT_EQ(outputs.temporalLightData[pixel].x, outputs.canonicalLightData[pixel].x) << "pixel = " << pixel;
@@ -441,13 +484,40 @@ GPU_TEST(ReSTIRTemporalReservoirPassthrough)
         EXPECT_LE(outputs.firstFrameReprojectionSuccess[pixel], 1.f) << "pixel = " << pixel;
         EXPECT_GE(outputs.secondFrameReprojectionSuccess[pixel], 0.f) << "pixel = " << pixel;
         EXPECT_LE(outputs.secondFrameReprojectionSuccess[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.firstFrameDepthValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.firstFrameDepthValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.secondFrameDepthValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.secondFrameDepthValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.firstFrameNormalValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.firstFrameNormalValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.secondFrameNormalValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.secondFrameNormalValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.firstFrameObjectValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.firstFrameObjectValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.secondFrameObjectValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.secondFrameObjectValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.firstFrameDisocclusionRejected[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.firstFrameDisocclusionRejected[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.secondFrameDisocclusionRejected[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.secondFrameDisocclusionRejected[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.firstFrameTemporalValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.firstFrameTemporalValidity[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.secondFrameTemporalValidity[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.secondFrameTemporalValidity[pixel], 1.f) << "pixel = " << pixel;
+
         if (outputs.firstFrameReprojectionSuccess[pixel] > 0.5f)
             ++firstFrameAcceptedCount;
         if (outputs.secondFrameReprojectionSuccess[pixel] > 0.5f)
             ++secondFrameAcceptedCount;
+        if (outputs.firstFrameTemporalValidity[pixel] > 0.5f)
+            ++firstFrameTemporalValidCount;
+        if (outputs.secondFrameTemporalValidity[pixel] > 0.5f)
+            ++secondFrameTemporalValidCount;
     }
 
     EXPECT_EQ(firstFrameAcceptedCount, 0u) << "The first frame must not accept temporal history before history textures are populated.";
     EXPECT_GT(secondFrameAcceptedCount, 0u) << "The second frame should find valid previous-frame reservoir history for static pixels.";
+    EXPECT_EQ(firstFrameTemporalValidCount, 0u) << "The first frame must not pass full temporal validity before history textures are populated.";
+    EXPECT_GT(secondFrameTemporalValidCount, 0u) << "The second frame should pass full temporal validity for static pixels.";
 }
 } // namespace Falcor

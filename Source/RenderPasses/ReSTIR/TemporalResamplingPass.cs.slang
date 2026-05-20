@@ -35,11 +35,25 @@ RWTexture2D<float4> temporalSampleRadianceTarget;
 RWTexture2D<float4> temporalReservoirWeights;
 RWTexture2D<uint4> temporalReservoirMetadata;
 RWTexture2D<float> gReprojectionSuccess;
+RWTexture2D<float> gDepthValidity;
+RWTexture2D<float> gNormalValidity;
+RWTexture2D<float> gObjectValidity;
+RWTexture2D<float> gDisocclusionRejected;
+RWTexture2D<float> gTemporalValidity;
+
+static const float kTemporalDepthThreshold = 0.05f;
+static const float kTemporalRelativeDepthThreshold = 0.05f;
+static const float kTemporalNormalThreshold = 0.95f;
 
 struct TemporalResamplingPass
 {
     Texture2D<float4> inputColor;
     Texture2D<float2> motionVec;
+    Texture2D<float4> posW;
+    Texture2D<float4> normW;
+    Texture2D<float> depth;
+    Texture2D<uint> instanceID;
+    Texture2D<uint> primitiveID;
 
     Texture2D<uint4> canonicalLightData;
     Texture2D<float4> canonicalSamplePosDistance;
@@ -49,6 +63,11 @@ struct TemporalResamplingPass
     Texture2D<uint4> canonicalReservoirMetadata;
 
     Texture2D<uint4> prevTemporalLightData;
+    Texture2D<float4> prevPosW;
+    Texture2D<float4> prevNormW;
+    Texture2D<float> prevDepth;
+    Texture2D<uint> prevInstanceID;
+    Texture2D<uint> prevPrimitiveID;
 
     uint2 frameDim;
     uint hasHistory;
@@ -64,19 +83,54 @@ struct TemporalResamplingPass
         return int2(previousPixel + float2(0.5f));
     }
 
-    bool hasValidReprojection(const uint2 pixel)
+    bool hasValidCurrentReservoir(const uint2 pixel)
     {
-        if (hasHistory == 0u)
+        return canonicalLightData[pixel].x != uint(ReSTIRLightType::Invalid);
+    }
+
+    bool hasValidCurrentSurface(const uint2 pixel)
+    {
+        return depth[pixel] > 0.f && instanceID[pixel] != kInvalidReSTIRID && primitiveID[pixel] != kInvalidReSTIRID;
+    }
+
+    bool hasValidHistorySurface(const int2 previousPixel)
+    {
+        return prevDepth[previousPixel] > 0.f && prevInstanceID[previousPixel] != kInvalidReSTIRID &&
+               prevPrimitiveID[previousPixel] != kInvalidReSTIRID;
+    }
+
+    bool hasValidReprojection(const uint2 pixel, out int2 previousPixel)
+    {
+        previousPixel = int2(-1, -1);
+
+        if (hasHistory == 0u || !hasValidCurrentReservoir(pixel) || !hasValidCurrentSurface(pixel))
             return false;
 
-        if (canonicalLightData[pixel].x == uint(ReSTIRLightType::Invalid))
-            return false;
-
-        const int2 previousPixel = computePreviousPixel(pixel);
+        previousPixel = computePreviousPixel(pixel);
         if (!isInsideFrame(previousPixel))
             return false;
 
-        return prevTemporalLightData[previousPixel].x != uint(ReSTIRLightType::Invalid);
+        return prevTemporalLightData[previousPixel].x != uint(ReSTIRLightType::Invalid) && hasValidHistorySurface(previousPixel);
+    }
+
+    bool isDepthCompatible(const uint2 pixel, const int2 previousPixel)
+    {
+        const float currentDepth = depth[pixel];
+        const float historyDepth = prevDepth[previousPixel];
+        const float threshold = max(kTemporalDepthThreshold, currentDepth * kTemporalRelativeDepthThreshold);
+        return abs(currentDepth - historyDepth) <= threshold;
+    }
+
+    bool isNormalCompatible(const uint2 pixel, const int2 previousPixel)
+    {
+        const float3 currentNormal = normalize(normW[pixel].xyz);
+        const float3 historyNormal = normalize(prevNormW[previousPixel].xyz);
+        return dot(currentNormal, historyNormal) >= kTemporalNormalThreshold;
+    }
+
+    bool isObjectCompatible(const uint2 pixel, const int2 previousPixel)
+    {
+        return instanceID[pixel] == prevInstanceID[previousPixel] && primitiveID[pixel] == prevPrimitiveID[previousPixel];
     }
 
     void execute(const uint2 pixel)
@@ -91,7 +145,20 @@ struct TemporalResamplingPass
         temporalSampleRadianceTarget[pixel] = canonicalSampleRadianceTarget[pixel];
         temporalReservoirWeights[pixel] = canonicalReservoirWeights[pixel];
         temporalReservoirMetadata[pixel] = canonicalReservoirMetadata[pixel];
-        gReprojectionSuccess[pixel] = hasValidReprojection(pixel) ? 1.f : 0.f;
+
+        int2 previousPixel;
+        const bool reprojectionSuccess = hasValidReprojection(pixel, previousPixel);
+        const bool depthValid = reprojectionSuccess && isDepthCompatible(pixel, previousPixel);
+        const bool normalValid = reprojectionSuccess && isNormalCompatible(pixel, previousPixel);
+        const bool objectValid = reprojectionSuccess && isObjectCompatible(pixel, previousPixel);
+        const bool temporalValid = reprojectionSuccess && depthValid && normalValid && objectValid;
+
+        gReprojectionSuccess[pixel] = reprojectionSuccess ? 1.f : 0.f;
+        gDepthValidity[pixel] = depthValid ? 1.f : 0.f;
+        gNormalValidity[pixel] = normalValid ? 1.f : 0.f;
+        gObjectValidity[pixel] = objectValid ? 1.f : 0.f;
+        gDisocclusionRejected[pixel] = reprojectionSuccess && !depthValid ? 1.f : 0.f;
+        gTemporalValidity[pixel] = temporalValid ? 1.f : 0.f;
     }
 };
 

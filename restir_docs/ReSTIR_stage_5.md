@@ -69,3 +69,48 @@
 - `ReSTIRTemporalReservoirPassthrough` 通过 D3D12/Vulkan。
 
 下一步建议先补齐 temporal validity debug，而不是直接 merge reservoir：先把 depth、normal、object/instance、disocclusion rejection 的每一项都可视化并验证，再做人审后的 reservoir merge。
+
+## 当前实现切片：temporal validity debug
+
+在上一节的重投影可见性基础上，本次补齐了第一版 temporal validity debug。这个切片仍然不做 current/history reservoir merge，只把将来 merge 前必须看清楚的 rejection 条件暴露出来。
+
+已完成：
+
+- `TemporalResamplingPass` 现在除了上一帧 reservoir/state，还会维护上一帧 surface history：
+  - `posW`
+  - `normW`
+  - `depth`
+  - `instanceID`
+  - `primitiveID`
+- 新增并标记以下 debug 输出：
+  - `reprojectionSuccess`
+  - `depthValidity`
+  - `normalValidity`
+  - `objectValidity`
+  - `disocclusionRejected`
+  - `temporalValidity`
+- `depthValidity` 当前使用线性深度的绝对/相对阈值。
+- `normalValidity` 当前使用世界法线 dot 阈值。
+- `objectValidity` 当前要求 instance ID 和 primitive ID 都匹配。
+- `disocclusionRejected` 当前表示 reprojection 成功但 depth validity 失败。
+- `temporalValidity` 当前表示 reprojection、depth、normal、object 全部通过。
+- `ReSTIRTemporalReservoirPassthrough` 覆盖第一帧 mask 全零、第二帧静态场景至少有有效 temporal validity，并继续确认 temporal reservoir 仍等于 canonical reservoir。
+
+仍未实现：
+
+- validity mask 尚未参与 reservoir merge 或 final shading。
+- material consistency debug。
+- confidence cap / history age 更新策略。
+- current/history reservoir 的组合 resampling。
+- temporal reservoir merge 的权重和 target function 复评估。
+- spatial reuse。
+
+验证结果：
+
+- ReSTIR plugin Release build 通过。
+- FalcorTest Release build 通过；沙箱内第一次运行仍因 Windows SDK 用户目录权限失败，提升权限后通过。
+- `ReSTIRReservoirDebugOutputs` 通过 D3D12/Vulkan。
+- `ReSTIRInitialCandidatePassIntegration` 通过 D3D12/Vulkan。
+- `ReSTIRTemporalReservoirPassthrough` 通过 D3D12/Vulkan。
+
+下一步建议先做人工可视化检查：静止镜头下 `temporalValidity` 应该在有效表面上有稳定区域；轻微移动或 disocclusion 时，`depthValidity` / `disocclusionRejected` 应该能揭示被拒绝的历史。通过这一步后，再进入需要人工 review 的 temporal reservoir merge。
