@@ -29,8 +29,19 @@
 
 namespace
 {
+std::string resolveShaderPath(const std::filesystem::path& relativePath)
+{
+    const auto sourcePath = getProjectDirectory() / "Source" / relativePath;
+    return std::filesystem::exists(sourcePath) ? sourcePath.string() : relativePath.generic_string();
+}
+
+const std::string kTemporalResamplingFile = resolveShaderPath("RenderPasses/ReSTIR/TemporalResamplingPass.cs.slang");
+
 const char kInput[] = "input";
 const char kOutput[] = "output";
+const char kMotionVec[] = "motionVec";
+const char kReprojectionSuccess[] = "reprojectionSuccess";
+
 const char kCanonicalLightData[] = "canonicalLightData";
 const char kCanonicalSamplePosDistance[] = "canonicalSamplePosDistance";
 const char kCanonicalSampleNormalPdf[] = "canonicalSampleNormalPdf";
@@ -60,6 +71,8 @@ const ReservoirChannel kReservoirChannels[] = {
     {kCanonicalReservoirWeights, kTemporalReservoirWeights, "Reservoir wSum/W/M/cachedTargetPdf", ResourceFormat::RGBA32Float},
     {kCanonicalReservoirMetadata, kTemporalReservoirMetadata, "Reservoir age/source frame/source pixel", ResourceFormat::RGBA32Uint},
 };
+
+const ResourceBindFlags kHistoryBindFlags = ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess;
 } // namespace
 
 TemporalResamplingPass::TemporalResamplingPass(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice) {}
@@ -73,9 +86,19 @@ RenderPassReflection TemporalResamplingPass::reflect(const CompileData& compileD
 {
     RenderPassReflection reflector;
     reflector.addInput(kInput, "Input texture from the previous ReSTIR stage.");
+    reflector.addInput(kMotionVec, "Motion vectors used to locate previous-frame reservoir history.")
+        .format(ResourceFormat::RG32Float)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+
     reflector.addOutput(kOutput, "Temporal resampling output.")
         .format(ResourceFormat::RGBA32Float)
+        .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource)
         .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+    reflector.addOutput(kReprojectionSuccess, "First temporal debug mask: valid previous-frame reprojected reservoir exists.")
+        .format(ResourceFormat::R32Float)
+        .bindFlags(ResourceBindFlags::UnorderedAccess | ResourceBindFlags::ShaderResource)
+        .texture2D(compileData.defaultTexDims.x, compileData.defaultTexDims.y);
+
     for (const auto& channel : kReservoirChannels)
     {
         reflector.addInput(channel.canonicalName, channel.desc)
@@ -89,17 +112,60 @@ RenderPassReflection TemporalResamplingPass::reflect(const CompileData& compileD
     return reflector;
 }
 
+void TemporalResamplingPass::compile(RenderContext* pRenderContext, const CompileData& compileData)
+{
+    if (any(mFrameDim != compileData.defaultTexDims))
+    {
+        mFrameDim = compileData.defaultTexDims;
+        mHasHistory = false;
+        mpPrevTemporalLightData = nullptr;
+        mpPrevTemporalSamplePosDistance = nullptr;
+        mpPrevTemporalSampleNormalPdf = nullptr;
+        mpPrevTemporalSampleRadianceTarget = nullptr;
+        mpPrevTemporalReservoirWeights = nullptr;
+        mpPrevTemporalReservoirMetadata = nullptr;
+    }
+}
+
 void TemporalResamplingPass::execute(RenderContext* pRenderContext, const RenderData& renderData)
 {
-    const auto& pInput = renderData.getTexture(kInput);
-    const auto& pOutput = renderData.getTexture(kOutput);
-    if (!pInput || !pOutput)
+    if (!mpScene)
     {
-        logWarning("TemporalResamplingPass::execute() - missing input or output resource.");
+        if (auto pOutput = renderData.getTexture(kOutput)) pRenderContext->clearUAV(pOutput->getUAV().get(), float4(0.f));
+        if (auto pReprojectionSuccess = renderData.getTexture(kReprojectionSuccess))
+            pRenderContext->clearUAV(pReprojectionSuccess->getUAV().get(), float4(0.f));
         return;
     }
 
-    pRenderContext->blit(pInput->getSRV(), pOutput->getRTV());
+    prepareHistoryTextures(pRenderContext);
+
+    if (!mpTemporalPass)
+    {
+        ProgramDesc desc;
+        desc.addShaderLibrary(kTemporalResamplingFile).csEntry("main");
+        mpTemporalPass = ComputePass::create(mpDevice, desc, {}, true);
+    }
+
+    const auto& pInput = renderData.getTexture(kInput);
+    const auto& pOutput = renderData.getTexture(kOutput);
+    const auto& pMotionVec = renderData.getTexture(kMotionVec);
+    const auto& pReprojectionSuccess = renderData.getTexture(kReprojectionSuccess);
+    if (!pInput || !pOutput || !pMotionVec || !pReprojectionSuccess)
+    {
+        logWarning("TemporalResamplingPass::execute() - missing color, motion vector, or reprojection output resource.");
+        return;
+    }
+
+    auto rootVar = mpTemporalPass->getRootVar();
+    auto var = rootVar["gTemporalResamplingPass"];
+    var["inputColor"] = pInput;
+    var["motionVec"] = pMotionVec;
+    var["prevTemporalLightData"] = mpPrevTemporalLightData;
+    var["frameDim"] = mFrameDim;
+    var["hasHistory"] = mHasHistory ? 1u : 0u;
+
+    rootVar["gOutput"] = pOutput;
+    rootVar["gReprojectionSuccess"] = pReprojectionSuccess;
 
     for (const auto& channel : kReservoirChannels)
     {
@@ -111,8 +177,58 @@ void TemporalResamplingPass::execute(RenderContext* pRenderContext, const Render
             return;
         }
 
-        pRenderContext->copyResource(pTemporal.get(), pCanonical.get());
+        var[channel.canonicalName] = pCanonical;
+        rootVar[channel.temporalName] = pTemporal;
     }
+
+    mpTemporalPass->execute(pRenderContext, mFrameDim.x, mFrameDim.y);
+    updateHistory(pRenderContext, renderData);
 }
 
 void TemporalResamplingPass::renderUI(Gui::Widgets& widget) {}
+
+void TemporalResamplingPass::setScene(RenderContext* pRenderContext, const ref<Scene>& pScene)
+{
+    mpScene = pScene;
+    mHasHistory = false;
+    recreatePrograms();
+}
+
+void TemporalResamplingPass::recreatePrograms()
+{
+    mpTemporalPass = nullptr;
+}
+
+void TemporalResamplingPass::prepareHistoryTextures(RenderContext* pRenderContext)
+{
+    auto createHistoryTexture = [&](ref<Texture>& pTexture, ResourceFormat format)
+    {
+        if (pTexture && pTexture->getWidth() == mFrameDim.x && pTexture->getHeight() == mFrameDim.y)
+            return;
+
+        pTexture = mpDevice->createTexture2D(mFrameDim.x, mFrameDim.y, format, 1, 1, nullptr, kHistoryBindFlags);
+        if (isIntegerFormat(format))
+            pRenderContext->clearUAV(pTexture->getUAV().get(), uint4(0));
+        else
+            pRenderContext->clearUAV(pTexture->getUAV().get(), float4(0.f));
+        mHasHistory = false;
+    };
+
+    createHistoryTexture(mpPrevTemporalLightData, ResourceFormat::RGBA32Uint);
+    createHistoryTexture(mpPrevTemporalSamplePosDistance, ResourceFormat::RGBA32Float);
+    createHistoryTexture(mpPrevTemporalSampleNormalPdf, ResourceFormat::RGBA32Float);
+    createHistoryTexture(mpPrevTemporalSampleRadianceTarget, ResourceFormat::RGBA32Float);
+    createHistoryTexture(mpPrevTemporalReservoirWeights, ResourceFormat::RGBA32Float);
+    createHistoryTexture(mpPrevTemporalReservoirMetadata, ResourceFormat::RGBA32Uint);
+}
+
+void TemporalResamplingPass::updateHistory(RenderContext* pRenderContext, const RenderData& renderData)
+{
+    pRenderContext->copyResource(mpPrevTemporalLightData.get(), renderData.getTexture(kTemporalLightData).get());
+    pRenderContext->copyResource(mpPrevTemporalSamplePosDistance.get(), renderData.getTexture(kTemporalSamplePosDistance).get());
+    pRenderContext->copyResource(mpPrevTemporalSampleNormalPdf.get(), renderData.getTexture(kTemporalSampleNormalPdf).get());
+    pRenderContext->copyResource(mpPrevTemporalSampleRadianceTarget.get(), renderData.getTexture(kTemporalSampleRadianceTarget).get());
+    pRenderContext->copyResource(mpPrevTemporalReservoirWeights.get(), renderData.getTexture(kTemporalReservoirWeights).get());
+    pRenderContext->copyResource(mpPrevTemporalReservoirMetadata.get(), renderData.getTexture(kTemporalReservoirMetadata).get());
+    mHasHistory = true;
+}

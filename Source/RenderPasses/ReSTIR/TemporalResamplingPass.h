@@ -45,10 +45,28 @@ public:
 
     Properties getProperties() const override;
     RenderPassReflection reflect(const CompileData& compileData) override;
-    void compile(RenderContext* pRenderContext, const CompileData& compileData) override {}
+    void compile(RenderContext* pRenderContext, const CompileData& compileData) override;
     void execute(RenderContext* pRenderContext, const RenderData& renderData) override;
     void renderUI(Gui::Widgets& widget) override;
-    void setScene(RenderContext* pRenderContext, const ref<Scene>& pScene) override {}
+    void setScene(RenderContext* pRenderContext, const ref<Scene>& pScene) override;
     bool onMouseEvent(const MouseEvent& mouseEvent) override { return false; }
     bool onKeyEvent(const KeyboardEvent& keyEvent) override { return false; }
+
+private:
+    void recreatePrograms();
+    void prepareHistoryTextures(RenderContext* pRenderContext);
+    void updateHistory(RenderContext* pRenderContext, const RenderData& renderData);
+
+    ref<Scene> mpScene;
+    ref<ComputePass> mpTemporalPass;
+
+    uint2 mFrameDim = {};
+    bool mHasHistory = false;
+
+    ref<Texture> mpPrevTemporalLightData;
+    ref<Texture> mpPrevTemporalSamplePosDistance;
+    ref<Texture> mpPrevTemporalSampleNormalPdf;
+    ref<Texture> mpPrevTemporalSampleRadianceTarget;
+    ref<Texture> mpPrevTemporalReservoirWeights;
+    ref<Texture> mpPrevTemporalReservoirMetadata;
 };

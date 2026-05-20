@@ -4,11 +4,11 @@
 
 Completed milestone: M02: Initial RIS / Reservoir, no reuse.
 
-Active transition: M03 preparation. The current-frame canonical reservoir/state is now exported from `InitialCandidatePass` and consumed by `TemporalResamplingPass` as a pass-through resource.
+Active transition: M03 temporal reuse. The current-frame canonical reservoir/state is exported from `InitialCandidatePass`; `TemporalResamplingPass` now owns previous-frame temporal history textures, performs a first motion-vector reprojection lookup, and exposes a reprojection-success debug mask while keeping reservoir merge disabled.
 
 ## Last Completed Task
 
-Added explicit cross-pass reservoir/state resources for the selected current-frame canonical reservoir.
+Added the first temporal history/reprojection slice for M03.
 
 Current behavior:
 
@@ -33,24 +33,32 @@ Current behavior:
   - `temporalSampleRadianceTarget`
   - `temporalReservoirWeights`
   - `temporalReservoirMetadata`
-- `scripts/ReSTIRDI.py` connects and marks the canonical and temporal reservoir resources.
+- `TemporalResamplingPass` allocates previous-frame history textures for the temporal reservoir/state and updates them from the current temporal outputs after each frame.
+- `TemporalResamplingPass` reads `GBufferPass.motionVec`, reprojects each current pixel to a previous-frame pixel, and writes `reprojectionSuccess`.
+- `reprojectionSuccess` currently validates only:
+  - previous temporal history exists,
+  - current canonical light data is valid,
+  - the reprojected pixel is inside the frame,
+  - previous temporal light data at that pixel is valid.
+- Reservoir merge remains disabled. Temporal reservoir outputs are still pass-through copies of the canonical reservoir/state.
+- `scripts/ReSTIRDI.py` connects `GBufferPass.motionVec` to `TemporalResamplingPass.motionVec` and marks `TemporalResamplingPass.reprojectionSuccess`.
 
 ## Verified
 
 - `GBufferPass` produces the surface data needed by the initial reservoir path, including world position, world normal, linear depth, material parameters, view direction, motion vector, instance ID, and primitive ID.
 - `ReSTIRData.slangh` defines the shared `ReSTIRLightSample`, `ReSTIRSurfaceData`, `ReSTIRReservoir`, and `ReSTIRHistoryData` contracts.
 - `InitialCandidatePass` consumes the G-buffer outputs directly and writes the four reservoir debug textures plus the six canonical reservoir textures.
-- `TemporalResamplingPass` reads the canonical reservoir textures and copies them to temporal reservoir textures without history lookup, reprojection, validity testing, or merge.
+- `TemporalResamplingPass` reads the canonical reservoir textures, keeps previous-frame temporal history textures alive across frames, computes a first reprojection-success mask, and copies canonical reservoir/state to temporal outputs without merge.
 - `ReSTIRInitialCandidatePassIntegration` now also checks that canonical reservoir light type and `wSum/W/M` match the existing debug outputs.
-- `ReSTIRTemporalReservoirPassthrough` checks that temporal reservoir outputs match canonical reservoir inputs on D3D12 and Vulkan.
+- `ReSTIRTemporalReservoirPassthrough` checks that temporal reservoir outputs match canonical reservoir inputs on D3D12 and Vulkan, that first-frame reprojection success is all zero, and that the second frame contains at least one successful reprojection.
 - `restir_docs/ReSTIR_Stage3_Implementation.md` documents the current initial RIS / reservoir stage and the cross-pass canonical reservoir layout.
 
 ## Last Validation
 
 - `& 'D:\vs\MSBuild\Current\Bin\amd64\MSBuild.exe' 'E:\GithubProject\Falcor\build\windows-vs2022\Source\RenderPasses\ReSTIR\ReSTIR.vcxproj' /t:Build '/p:Configuration=Release;Platform=x64' /m`
-  - Result: passed.
+  - Result: passed with 0 warnings and 0 errors.
 - `& 'D:\vs\MSBuild\Current\Bin\amd64\MSBuild.exe' 'E:\GithubProject\Falcor\build\windows-vs2022\Source\Tools\FalcorTest\FalcorTest.vcxproj' /t:Build '/p:Configuration=Release;Platform=x64' /m`
-  - Result: passed after rerunning outside the sandbox because MSBuild needed access to `C:\Users\Lin\AppData\Local\Microsoft SDKs`.
+  - Result: initial sandbox run failed because MSBuild needed access to `C:\Users\Lin\AppData\Local\Microsoft SDKs`; the same command passed with elevated permissions, 0 warnings and 0 errors.
 - `build\windows-vs2022\bin\Release\FalcorTest.exe --test-case ReSTIRReservoirDebugOutputs`
   - Result: passed on D3D12 and Vulkan.
 - `build\windows-vs2022\bin\Release\FalcorTest.exe --test-case ReSTIRInitialCandidatePassIntegration`
@@ -60,11 +68,11 @@ Current behavior:
 
 ## Known Issues / Not Started
 
-- No temporal reuse yet.
-- No history buffer ping-pong yet.
-- `TemporalResamplingPass` is still a pass-through stage for both color and reservoir/state.
-- No reprojection yet.
-- No temporal validity checks yet.
+- Full temporal reuse is not implemented yet.
+- `TemporalResamplingPass` is still a pass-through stage for color and reservoir/state; it does not combine current and history reservoirs.
+- Previous-frame history is held internally by `TemporalResamplingPass`; there is no external graph resource or explicit ping-pong contract yet.
+- Reprojection validity is currently limited to history existence, frame bounds, and valid light-data sentinels.
+- No depth, normal, object/instance, primitive, material, or disocclusion rejection yet.
 - No reservoir merge between current and history samples yet.
 - No spatial reuse yet.
 - `SpatialResamplingPass` is still a pass-through blit.
@@ -74,12 +82,12 @@ Current behavior:
 
 ## Next Task
 
-Begin the smallest M03 temporal reuse slice:
+Continue M03 temporal reuse in the next smallest slice:
 
-1. Add previous-frame history storage for the temporal reservoir/state while keeping canonical, temporal, and future spatial resources separate.
-2. Use motion vectors to locate the previous-frame pixel.
-3. Add the first validity mask/debug output for reprojection success only.
-4. Keep reservoir merge disabled until reprojection and history resource lifetime are validated.
+1. Add current/previous surface history needed for temporal validity checks, or expose enough G-buffer history for validation.
+2. Expand `reprojectionSuccess` into explicit temporal validity debug outputs for depth, normal, object/instance, and disocclusion rejection.
+3. Keep reservoir merge disabled until those validity masks are validated on camera motion and disocclusion cases.
+4. After validity is reviewed, implement the first human-reviewed temporal reservoir merge path.
 
 ## Important Constraints
 

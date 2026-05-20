@@ -68,6 +68,8 @@ struct TemporalReservoirOutputs
     std::vector<float4> canonicalReservoirWeights;
     std::vector<uint4> temporalLightData;
     std::vector<float4> temporalReservoirWeights;
+    std::vector<float> firstFrameReprojectionSuccess;
+    std::vector<float> secondFrameReprojectionSuccess;
 
     size_t getPixelCount() const { return size_t(width) * size_t(height); }
 };
@@ -196,6 +198,7 @@ ref<RenderGraph> createTemporalPassthroughGraph(const ref<Device>& pDevice, uint
     pGraph->addPass(pTemporal, "TemporalResamplingPass");
 
     pGraph->addEdge("VBufferRT.vbuffer", "GBufferPass.vbuffer");
+    pGraph->addEdge("VBufferRT.mvec", "GBufferPass.mvec");
     pGraph->addEdge("VBufferRT.vbuffer", "InitialCandidatePass.vbuffer");
     pGraph->addEdge("GBufferPass.posW", "InitialCandidatePass.posW");
     pGraph->addEdge("GBufferPass.normW", "InitialCandidatePass.normW");
@@ -210,11 +213,13 @@ ref<RenderGraph> createTemporalPassthroughGraph(const ref<Device>& pDevice, uint
     pGraph->addEdge("InitialCandidatePass.canonicalSampleRadianceTarget", "TemporalResamplingPass.canonicalSampleRadianceTarget");
     pGraph->addEdge("InitialCandidatePass.canonicalReservoirWeights", "TemporalResamplingPass.canonicalReservoirWeights");
     pGraph->addEdge("InitialCandidatePass.canonicalReservoirMetadata", "TemporalResamplingPass.canonicalReservoirMetadata");
+    pGraph->addEdge("GBufferPass.motionVec", "TemporalResamplingPass.motionVec");
 
     pGraph->markOutput("InitialCandidatePass.canonicalLightData");
     pGraph->markOutput("InitialCandidatePass.canonicalReservoirWeights");
     pGraph->markOutput("TemporalResamplingPass.temporalLightData");
     pGraph->markOutput("TemporalResamplingPass.temporalReservoirWeights");
+    pGraph->markOutput("TemporalResamplingPass.reprojectionSuccess");
 
     return pGraph;
 }
@@ -257,6 +262,11 @@ TemporalReservoirOutputs runTemporalReservoirPassthrough(GPUUnitTestContext& ctx
     pGraph->onResize(pTargetFbo.get());
     pGraph->execute(ctx.getRenderContext());
 
+    std::vector<float> firstFrameReprojectionSuccess =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.reprojectionSuccess"));
+
+    pGraph->execute(ctx.getRenderContext());
+
     TemporalReservoirOutputs outputs;
     outputs.width = kWidth;
     outputs.height = kHeight;
@@ -266,6 +276,9 @@ TemporalReservoirOutputs runTemporalReservoirPassthrough(GPUUnitTestContext& ctx
     outputs.temporalLightData = readTextureData<uint4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalLightData"));
     outputs.temporalReservoirWeights =
         readTextureData<float4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalReservoirWeights"));
+    outputs.firstFrameReprojectionSuccess = std::move(firstFrameReprojectionSuccess);
+    outputs.secondFrameReprojectionSuccess =
+        readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.reprojectionSuccess"));
 
     return outputs;
 }
@@ -407,6 +420,8 @@ GPU_TEST(ReSTIRTemporalReservoirPassthrough)
     ASSERT_GT(pixelCount, 0);
 
     constexpr float kEpsilon = 1e-6f;
+    size_t firstFrameAcceptedCount = 0;
+    size_t secondFrameAcceptedCount = 0;
     for (size_t pixel = 0; pixel < pixelCount; ++pixel)
     {
         EXPECT_EQ(outputs.temporalLightData[pixel].x, outputs.canonicalLightData[pixel].x) << "pixel = " << pixel;
@@ -421,6 +436,18 @@ GPU_TEST(ReSTIRTemporalReservoirPassthrough)
             "temporalReservoirWeights",
             uint32_t(pixel)
         );
+
+        EXPECT_GE(outputs.firstFrameReprojectionSuccess[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.firstFrameReprojectionSuccess[pixel], 1.f) << "pixel = " << pixel;
+        EXPECT_GE(outputs.secondFrameReprojectionSuccess[pixel], 0.f) << "pixel = " << pixel;
+        EXPECT_LE(outputs.secondFrameReprojectionSuccess[pixel], 1.f) << "pixel = " << pixel;
+        if (outputs.firstFrameReprojectionSuccess[pixel] > 0.5f)
+            ++firstFrameAcceptedCount;
+        if (outputs.secondFrameReprojectionSuccess[pixel] > 0.5f)
+            ++secondFrameAcceptedCount;
     }
+
+    EXPECT_EQ(firstFrameAcceptedCount, 0u) << "The first frame must not accept temporal history before history textures are populated.";
+    EXPECT_GT(secondFrameAcceptedCount, 0u) << "The second frame should find valid previous-frame reservoir history for static pixels.";
 }
 } // namespace Falcor

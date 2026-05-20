@@ -13,6 +13,7 @@ target_sources(ReSTIR PRIVATE
     ReSTIRData.slangh
     SpatialResamplingPass.cpp
     SpatialResamplingPass.h
+    TemporalResamplingPass.cs.slang
     TemporalResamplingPass.cpp
     TemporalResamplingPass.h
 )
