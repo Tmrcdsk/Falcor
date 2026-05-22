@@ -114,3 +114,52 @@
 - `ReSTIRTemporalReservoirPassthrough` 通过 D3D12/Vulkan。
 
 下一步建议先做人工可视化检查：静止镜头下 `temporalValidity` 应该在有效表面上有稳定区域；轻微移动或 disocclusion 时，`depthValidity` / `disocclusionRejected` 应该能揭示被拒绝的历史。通过这一步后，再进入需要人工 review 的 temporal reservoir merge。
+
+## 人工 validity 检查记录
+
+人工检查结果：
+
+- 静止时 `temporalValidity` 大面积为 1，边缘少量为 0。由于 Monte Carlo 噪声，每帧会有少量变化的黑点。
+- 轻微移动时 `disocclusionRejected` 在边缘亮，行为合理。
+- `objectValidity` 在物体边缘为黑，在物体内部平滑，行为合理。
+- `depthValidity` 在快速接近物体时出现大片黑色，行为合理。
+
+结论：当前 validity mask 足够进入第一个保守 temporal reservoir merge 切片。
+
+## 当前实现切片：保守 temporal reservoir merge
+
+本次实现了第一个 temporal reservoir merge，但仍然保持几个边界：
+
+- 只在 `temporalValidity == 1` 时 merge。
+- `temporalValidity == 0` 时继续输出 canonical reservoir。
+- merge 只写 `temporalReservoir*`，不覆盖 canonical reservoir。
+- `FinalShadingPass` 仍未消费 temporal reservoir。
+- 不做 spatial reuse。
+
+当前 merge 规则：
+
+- 当前 canonical reservoir 和上一帧 reprojected temporal reservoir 各作为一个候选 reservoir。
+- 候选 reservoir 的选择权重使用各自的 `wSum`。
+- 合并后的 `wSum = current.wSum + history.wSum`。
+- 合并后的 `M = current.M + history.M`。
+- 如果选中 history sample，则输出上一帧 temporal sample，并把 metadata `age` 加 1。
+- 如果选中 current sample，则输出当前 canonical sample。
+- 合并后的 `W = mergedWSum / (selectedCachedTarget * mergedM)`。
+
+重要限制：
+
+- 这里使用的是 selected sample 的 cached target estimate。
+- 还没有在当前 surface 下重新评估 history sample 的 target function。
+- 还没有重新 trace visibility。
+- 还没有 confidence cap / history length cap。
+- 还没有 weighted MIS / confidence weights。
+
+所以这个 merge 是 M03 的算法脚手架，不是最终 correctness 版本。下一步必须围绕 target re-evaluation、visibility policy、confidence cap 做人审。
+
+验证结果：
+
+- ReSTIR plugin Release build 通过。
+- FalcorTest Release build 通过；沙箱内第一次运行仍因 Windows SDK 用户目录权限失败，提升权限后通过。
+- `ReSTIRReservoirDebugOutputs` 通过 D3D12/Vulkan。
+- `ReSTIRInitialCandidatePassIntegration` 通过 D3D12/Vulkan。
+- `ReSTIRTemporalReservoirPassthrough` 通过 D3D12/Vulkan，并验证 valid temporal pixels 会合并 current/history reservoir confidence。

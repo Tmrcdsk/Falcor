@@ -63,6 +63,11 @@ struct TemporalResamplingPass
     Texture2D<uint4> canonicalReservoirMetadata;
 
     Texture2D<uint4> prevTemporalLightData;
+    Texture2D<float4> prevTemporalSamplePosDistance;
+    Texture2D<float4> prevTemporalSampleNormalPdf;
+    Texture2D<float4> prevTemporalSampleRadianceTarget;
+    Texture2D<float4> prevTemporalReservoirWeights;
+    Texture2D<uint4> prevTemporalReservoirMetadata;
     Texture2D<float4> prevPosW;
     Texture2D<float4> prevNormW;
     Texture2D<float> prevDepth;
@@ -133,18 +138,83 @@ struct TemporalResamplingPass
         return instanceID[pixel] == prevInstanceID[previousPixel] && primitiveID[pixel] == prevPrimitiveID[previousPixel];
     }
 
+    uint hash(uint x)
+    {
+        x ^= x >> 16;
+        x *= 0x7feb352du;
+        x ^= x >> 15;
+        x *= 0x846ca68bu;
+        x ^= x >> 16;
+        return x;
+    }
+
+    float random01(const uint2 pixel, const uint frameIndex)
+    {
+        const uint seed = pixel.x * 1973u + pixel.y * 9277u + frameIndex * 26699u + 0x68bc21ebu;
+        return (hash(seed) & 0x00ffffffu) / 16777216.f;
+    }
+
+    bool shouldSelectHistory(const uint2 pixel, const float currentWSum, const float historyWSum)
+    {
+        const float totalWSum = currentWSum + historyWSum;
+        if (totalWSum <= 0.f)
+            return false;
+
+        const uint frameIndex = canonicalReservoirMetadata[pixel].y;
+        return random01(pixel, frameIndex) < historyWSum / totalWSum;
+    }
+
+    void writeMergedReservoir(const uint2 pixel, const int2 previousPixel)
+    {
+        const float4 currentWeights = canonicalReservoirWeights[pixel];
+        const float4 historyWeights = prevTemporalReservoirWeights[previousPixel];
+        const float currentWSum = max(currentWeights.x, 0.f);
+        const float historyWSum = max(historyWeights.x, 0.f);
+        const float currentM = max(currentWeights.z, 0.f);
+        const float historyM = max(historyWeights.z, 0.f);
+
+        const bool selectHistory = shouldSelectHistory(pixel, currentWSum, historyWSum);
+
+        float4 selectedReservoirWeights = selectHistory ? historyWeights : currentWeights;
+        uint4 selectedMetadata = selectHistory ? prevTemporalReservoirMetadata[previousPixel] : canonicalReservoirMetadata[pixel];
+
+        selectedReservoirWeights.x = currentWSum + historyWSum;
+        selectedReservoirWeights.z = currentM + historyM;
+
+        // First M03 merge slice: use the selected sample's cached target estimate.
+        // This is intentionally documented as an approximation until target re-evaluation is implemented.
+        const float selectedTarget = selectedReservoirWeights.w;
+        if (selectedTarget > 0.f && selectedReservoirWeights.z > 0.f)
+            selectedReservoirWeights.y = selectedReservoirWeights.x / (selectedTarget * selectedReservoirWeights.z);
+        else
+            selectedReservoirWeights.y = 0.f;
+
+        if (selectHistory)
+        {
+            temporalLightData[pixel] = prevTemporalLightData[previousPixel];
+            temporalSamplePosDistance[pixel] = prevTemporalSamplePosDistance[previousPixel];
+            temporalSampleNormalPdf[pixel] = prevTemporalSampleNormalPdf[previousPixel];
+            temporalSampleRadianceTarget[pixel] = prevTemporalSampleRadianceTarget[previousPixel];
+            selectedMetadata.x += 1u;
+        }
+        else
+        {
+            temporalLightData[pixel] = canonicalLightData[pixel];
+            temporalSamplePosDistance[pixel] = canonicalSamplePosDistance[pixel];
+            temporalSampleNormalPdf[pixel] = canonicalSampleNormalPdf[pixel];
+            temporalSampleRadianceTarget[pixel] = canonicalSampleRadianceTarget[pixel];
+        }
+
+        temporalReservoirWeights[pixel] = selectedReservoirWeights;
+        temporalReservoirMetadata[pixel] = selectedMetadata;
+    }
+
     void execute(const uint2 pixel)
     {
         if (any(pixel >= frameDim))
             return;
 
         gOutput[pixel] = inputColor[pixel];
-        temporalLightData[pixel] = canonicalLightData[pixel];
-        temporalSamplePosDistance[pixel] = canonicalSamplePosDistance[pixel];
-        temporalSampleNormalPdf[pixel] = canonicalSampleNormalPdf[pixel];
-        temporalSampleRadianceTarget[pixel] = canonicalSampleRadianceTarget[pixel];
-        temporalReservoirWeights[pixel] = canonicalReservoirWeights[pixel];
-        temporalReservoirMetadata[pixel] = canonicalReservoirMetadata[pixel];
 
         int2 previousPixel;
         const bool reprojectionSuccess = hasValidReprojection(pixel, previousPixel);
@@ -159,6 +229,20 @@ struct TemporalResamplingPass
         gObjectValidity[pixel] = objectValid ? 1.f : 0.f;
         gDisocclusionRejected[pixel] = reprojectionSuccess && !depthValid ? 1.f : 0.f;
         gTemporalValidity[pixel] = temporalValid ? 1.f : 0.f;
+
+        if (temporalValid)
+        {
+            writeMergedReservoir(pixel, previousPixel);
+        }
+        else
+        {
+            temporalLightData[pixel] = canonicalLightData[pixel];
+            temporalSamplePosDistance[pixel] = canonicalSamplePosDistance[pixel];
+            temporalSampleNormalPdf[pixel] = canonicalSampleNormalPdf[pixel];
+            temporalSampleRadianceTarget[pixel] = canonicalSampleRadianceTarget[pixel];
+            temporalReservoirWeights[pixel] = canonicalReservoirWeights[pixel];
+            temporalReservoirMetadata[pixel] = canonicalReservoirMetadata[pixel];
+        }
     }
 };
 

@@ -234,6 +234,11 @@ void TemporalResamplingPass::execute(RenderContext* pRenderContext, const Render
     var["instanceID"] = pInstanceID;
     var["primitiveID"] = pPrimitiveID;
     var["prevTemporalLightData"] = mpPrevTemporalLightData;
+    var["prevTemporalSamplePosDistance"] = mpPrevTemporalSamplePosDistance;
+    var["prevTemporalSampleNormalPdf"] = mpPrevTemporalSampleNormalPdf;
+    var["prevTemporalSampleRadianceTarget"] = mpPrevTemporalSampleRadianceTarget;
+    var["prevTemporalReservoirWeights"] = mpPrevTemporalReservoirWeights;
+    var["prevTemporalReservoirMetadata"] = mpPrevTemporalReservoirMetadata;
     var["prevPosW"] = mpPrevPosW;
     var["prevNormW"] = mpPrevNormW;
     var["prevDepth"] = mpPrevDepth;

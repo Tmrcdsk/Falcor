@@ -68,6 +68,7 @@ struct TemporalReservoirOutputs
     std::vector<float4> canonicalReservoirWeights;
     std::vector<uint4> temporalLightData;
     std::vector<float4> temporalReservoirWeights;
+    std::vector<uint4> temporalReservoirMetadata;
     std::vector<float> firstFrameReprojectionSuccess;
     std::vector<float> secondFrameReprojectionSuccess;
     std::vector<float> firstFrameDepthValidity;
@@ -234,6 +235,7 @@ ref<RenderGraph> createTemporalPassthroughGraph(const ref<Device>& pDevice, uint
     pGraph->markOutput("InitialCandidatePass.canonicalReservoirWeights");
     pGraph->markOutput("TemporalResamplingPass.temporalLightData");
     pGraph->markOutput("TemporalResamplingPass.temporalReservoirWeights");
+    pGraph->markOutput("TemporalResamplingPass.temporalReservoirMetadata");
     pGraph->markOutput("TemporalResamplingPass.reprojectionSuccess");
     pGraph->markOutput("TemporalResamplingPass.depthValidity");
     pGraph->markOutput("TemporalResamplingPass.normalValidity");
@@ -306,6 +308,8 @@ TemporalReservoirOutputs runTemporalReservoirPassthrough(GPUUnitTestContext& ctx
     outputs.temporalLightData = readTextureData<uint4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalLightData"));
     outputs.temporalReservoirWeights =
         readTextureData<float4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalReservoirWeights"));
+    outputs.temporalReservoirMetadata =
+        readTextureData<uint4>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.temporalReservoirMetadata"));
     outputs.firstFrameReprojectionSuccess = std::move(firstFrameReprojectionSuccess);
     outputs.secondFrameReprojectionSuccess =
         readTextureData<float>(ctx.getRenderContext(), pGraph->getOutput("TemporalResamplingPass.reprojectionSuccess"));
@@ -465,21 +469,10 @@ GPU_TEST(ReSTIRTemporalReservoirPassthrough)
     size_t secondFrameAcceptedCount = 0;
     size_t firstFrameTemporalValidCount = 0;
     size_t secondFrameTemporalValidCount = 0;
+    size_t mergedReservoirCount = 0;
+    size_t selectedHistoryCount = 0;
     for (size_t pixel = 0; pixel < pixelCount; ++pixel)
     {
-        EXPECT_EQ(outputs.temporalLightData[pixel].x, outputs.canonicalLightData[pixel].x) << "pixel = " << pixel;
-        EXPECT_EQ(outputs.temporalLightData[pixel].y, outputs.canonicalLightData[pixel].y) << "pixel = " << pixel;
-        EXPECT_EQ(outputs.temporalLightData[pixel].z, outputs.canonicalLightData[pixel].z) << "pixel = " << pixel;
-        EXPECT_EQ(outputs.temporalLightData[pixel].w, outputs.canonicalLightData[pixel].w) << "pixel = " << pixel;
-        expectFloat4Near(
-            ctx,
-            outputs.temporalReservoirWeights[pixel],
-            outputs.canonicalReservoirWeights[pixel],
-            kEpsilon,
-            "temporalReservoirWeights",
-            uint32_t(pixel)
-        );
-
         EXPECT_GE(outputs.firstFrameReprojectionSuccess[pixel], 0.f) << "pixel = " << pixel;
         EXPECT_LE(outputs.firstFrameReprojectionSuccess[pixel], 1.f) << "pixel = " << pixel;
         EXPECT_GE(outputs.secondFrameReprojectionSuccess[pixel], 0.f) << "pixel = " << pixel;
@@ -512,12 +505,37 @@ GPU_TEST(ReSTIRTemporalReservoirPassthrough)
         if (outputs.firstFrameTemporalValidity[pixel] > 0.5f)
             ++firstFrameTemporalValidCount;
         if (outputs.secondFrameTemporalValidity[pixel] > 0.5f)
+        {
             ++secondFrameTemporalValidCount;
+            EXPECT_GE(outputs.temporalReservoirWeights[pixel].x, outputs.canonicalReservoirWeights[pixel].x - kEpsilon) << "pixel = " << pixel;
+            EXPECT_GE(outputs.temporalReservoirWeights[pixel].z, outputs.canonicalReservoirWeights[pixel].z + 0.5f) << "pixel = " << pixel;
+            EXPECT_GT(outputs.temporalReservoirWeights[pixel].y, 0.f) << "pixel = " << pixel;
+            ++mergedReservoirCount;
+            if (outputs.temporalReservoirMetadata[pixel].x > 0u)
+                ++selectedHistoryCount;
+        }
+        else
+        {
+            EXPECT_EQ(outputs.temporalLightData[pixel].x, outputs.canonicalLightData[pixel].x) << "pixel = " << pixel;
+            EXPECT_EQ(outputs.temporalLightData[pixel].y, outputs.canonicalLightData[pixel].y) << "pixel = " << pixel;
+            EXPECT_EQ(outputs.temporalLightData[pixel].z, outputs.canonicalLightData[pixel].z) << "pixel = " << pixel;
+            EXPECT_EQ(outputs.temporalLightData[pixel].w, outputs.canonicalLightData[pixel].w) << "pixel = " << pixel;
+            expectFloat4Near(
+                ctx,
+                outputs.temporalReservoirWeights[pixel],
+                outputs.canonicalReservoirWeights[pixel],
+                kEpsilon,
+                "temporalReservoirWeights",
+                uint32_t(pixel)
+            );
+        }
     }
 
     EXPECT_EQ(firstFrameAcceptedCount, 0u) << "The first frame must not accept temporal history before history textures are populated.";
     EXPECT_GT(secondFrameAcceptedCount, 0u) << "The second frame should find valid previous-frame reservoir history for static pixels.";
     EXPECT_EQ(firstFrameTemporalValidCount, 0u) << "The first frame must not pass full temporal validity before history textures are populated.";
     EXPECT_GT(secondFrameTemporalValidCount, 0u) << "The second frame should pass full temporal validity for static pixels.";
+    EXPECT_GT(mergedReservoirCount, 0u) << "Valid temporal pixels should merge current and history reservoir confidence.";
+    EXPECT_GT(selectedHistoryCount, 0u) << "At least one valid temporal pixel should select the reprojected history sample.";
 }
 } // namespace Falcor
